@@ -7,9 +7,9 @@ package nav
 
 import (
 	"cmp"
-	"container/heap"
 	"fmt"
 	"slices"
+	"sync"
 )
 
 const MaxExpansions = 20000
@@ -99,8 +99,113 @@ func (q queue) Less(i, j int) bool {
 	return a.cell.X < b.cell.X
 }
 func (q queue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
-func (q *queue) Push(v any)   { *q = append(*q, v.(node)) }
-func (q *queue) Pop() any     { n := len(*q) - 1; v := (*q)[n]; *q = (*q)[:n]; return v }
+
+// push and pop follow container/heap step for step without boxing each
+// node in an interface.
+func (q *queue) push(n node) {
+	*q = append(*q, n)
+	h := *q
+	for j := len(h) - 1; j > 0; {
+		i := (j - 1) / 2
+		if i == j || !h.Less(j, i) {
+			break
+		}
+		h.Swap(i, j)
+		j = i
+	}
+}
+
+func (q *queue) pop() node {
+	h := *q
+	n := len(h) - 1
+	h.Swap(0, n)
+	for i := 0; ; {
+		j1 := 2*i + 1
+		if j1 >= n || j1 < 0 {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n && h.Less(j2, j1) {
+			j = j2
+		}
+		if !h.Less(j, i) {
+			break
+		}
+		h.Swap(i, j)
+		i = j
+	}
+	v := h[n]
+	*q = h[:n]
+	return v
+}
+
+type visit struct {
+	parent Cell
+	cost   int
+	done   bool
+}
+
+// visits is the search's working set. Room-sized grids index a pooled
+// dense table by cell, stamped per search so it never needs clearing.
+// Larger maps keep a sparse table so the expansion cap stays meaningful.
+type visits struct {
+	width  int
+	stamp  uint32
+	dense  []denseVisit
+	sparse map[Cell]visit
+	q      queue
+}
+
+type denseVisit struct {
+	stamp uint32
+	visit
+}
+
+var visitPool = sync.Pool{New: func() any { return new(visits) }}
+
+func (g Grid) visits() *visits {
+	v := visitPool.Get().(*visits)
+	v.width = g.width
+	v.q = v.q[:0]
+	if len(g.blocked) > 256*1024 {
+		v.sparse = make(map[Cell]visit)
+		return v
+	}
+	v.sparse = nil
+	if cap(v.dense) < len(g.blocked) {
+		v.dense = make([]denseVisit, len(g.blocked))
+		v.stamp = 0
+	}
+	v.dense = v.dense[:len(g.blocked)]
+	v.stamp++
+	if v.stamp == 0 {
+		clear(v.dense)
+		v.stamp = 1
+	}
+	return v
+}
+
+func (v *visits) release() {
+	v.sparse = nil
+	visitPool.Put(v)
+}
+
+func (v *visits) get(c Cell) (visit, bool) {
+	if v.sparse != nil {
+		old, ok := v.sparse[c]
+		return old, ok
+	}
+	d := &v.dense[c.Z*v.width+c.X]
+	return d.visit, d.stamp == v.stamp
+}
+
+func (v *visits) set(c Cell, n visit) {
+	if v.sparse != nil {
+		v.sparse[c] = n
+		return
+	}
+	v.dense[c.Z*v.width+c.X] = denseVisit{v.stamp, n}
+}
 
 func (g Grid) Find(start, end Cell) Path {
 	return g.find(start, end, MaxExpansions)
@@ -115,25 +220,22 @@ func (g Grid) find(start, end Cell, limit int) Path {
 	if end != requested && start != end && g.Clear(start, end) {
 		return Path{Cells: []Cell{start, end}, Partial: true}
 	}
-	type visit struct {
-		parent Cell
-		cost   int
-		done   bool
-	}
-	// A sparse table keeps the expansion cap meaningful on large grids.
-	seen := map[Cell]visit{start: {}}
-	q := queue{{start, 0, distance(start, end)}}
+	seen := g.visits()
+	defer seen.release()
+	seen.set(start, visit{})
+	q := &seen.q
+	q.push(node{start, 0, distance(start, end)})
 	best := start
 	count := 0
 	for q.Len() > 0 && count < limit {
-		n := heap.Pop(&q).(node)
+		n := q.pop()
 		at := n.cell
-		v := seen[at]
+		v, _ := seen.get(at)
 		if v.done {
 			continue
 		}
 		v.done = true
-		seen[at] = v
+		seen.set(at, v)
 		count++
 		if distance(at, end) < distance(best, end) {
 			best = at
@@ -147,16 +249,17 @@ func (g Grid) find(start, end Cell, limit int) Path {
 				continue
 			}
 			step := n.cost + 1
-			if old, ok := seen[c]; ok && old.cost <= step {
+			if old, ok := seen.get(c); ok && old.cost <= step {
 				continue
 			}
-			seen[c] = visit{parent: at, cost: step}
-			heap.Push(&q, node{c, step, step + distance(c, end)})
+			seen.set(c, visit{parent: at, cost: step})
+			q.push(node{c, step, step + distance(c, end)})
 		}
 	}
 	cells := []Cell{best}
 	for best != start {
-		best = seen[best].parent
+		v, _ := seen.get(best)
+		best = v.parent
 		cells = append(cells, best)
 	}
 	slices.Reverse(cells)
