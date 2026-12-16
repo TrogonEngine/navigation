@@ -2,6 +2,7 @@ package nav_test
 
 import (
 	"context"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -187,6 +188,33 @@ func TestNavStitchAcrossSubScenes(t *testing.T) {
 	}
 	if _, err := nav.Stitch(left, right, exit, cell{Z: 1}); err == nil {
 		t.Fatal("diagonal seam")
+	}
+}
+
+func TestStitchAtWorldBoundary(t *testing.T) {
+	g, err := nav.Bake(1, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := nav.Room{Grid: g, Origin: cell{X: math.MaxInt}}
+	near := nav.Room{Grid: g, Origin: cell{X: math.MaxInt - 1}}
+	far := nav.Room{Grid: g, Origin: cell{X: math.MinInt}}
+	if _, err := nav.Stitch(edge, near, edge.Origin, near.Origin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nav.Stitch(edge, far, edge.Origin, far.Origin); err == nil {
+		t.Error("connected opposite ends of the world")
+	}
+	link := nav.Link{Kind: "portal", From: edge.Origin, To: far.Origin, Cost: 1}
+	if _, err := nav.Bridge(edge, far, link); err != nil {
+		t.Errorf("rejected a long link: %v", err)
+	}
+	edge.Grid, err = nav.Bake(2, 1, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nav.Stitch(edge, near, edge.Origin, near.Origin); err == nil {
+		t.Error("accepted a room that wraps across the world boundary")
 	}
 }
 

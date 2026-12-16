@@ -14,11 +14,31 @@ Needs Go 1.27 or later. The package name is `nav`.
 
 ## Find a path
 
+This room has a wall down column 2. Its only opening is at row 2. Closing that cell changes the route for the next search and leaves the original grid available to searches already in progress.
+
 ```go
-// A 12 by 6 room with a wall across it. Cell{X: 6, Z: 5} stays open.
-grid, err := nav.Bake(12, 6, 0, []nav.Rect{{Min: nav.Cell{X: 6}, Max: nav.Cell{X: 6, Z: 4}}})
-path := grid.Find(nav.Cell{X: 0, Z: 2}, nav.Cell{X: 11, Z: 2})
-fmt.Println(path.Cells, path.Cost) // the corners to walk through, and what it costs
+package main
+
+import (
+	"fmt"
+
+	"github.com/trogonengine/navigation"
+)
+
+func main() {
+	wall := nav.Rect{Min: nav.Cell{X: 2}, Max: nav.Cell{X: 2, Z: 1}}
+	room, err := nav.Bake(5, 3, 0, []nav.Rect{wall})
+	if err != nil {
+		panic(err)
+	}
+	closed, err := room.WithDoor(10, []nav.Cell{{X: 2, Z: 2}}, false)
+	if err != nil {
+		panic(err)
+	}
+	start, goal := nav.Cell{}, nav.Cell{X: 4}
+	fmt.Println(room.Find(start, goal).Partial)   // false
+	fmt.Println(closed.Find(start, goal).Partial) // true
+}
 ```
 
 The [example](example_test.go) adds mud, a jump and an agent that walks the path.
@@ -40,7 +60,17 @@ The [example](example_test.go) adds mud, a jump and an agent that walks the path
 
 ## Grids and costs
 
-Grids are immutable; every `With` method returns a copy. A step costs the mean of its two cells, one on plain ground, and paths take the cheapest route from cell to cell. Searches expand at most 20,000 nodes unless `Query.Limit` says otherwise, so raise it for costly areas on large grids. Grids beyond 512×512 have no regions: an unreachable goal then costs a whole search.
+Each grid covers one elevation on the XZ plane. [`Bake`](grid.go) takes width, height, clearance and solid rectangles. Coordinates start at zero and include both corners of a rectangle. Clearance expands obstacles along both axes, clipped to the grid.
+
+Every `With` method returns a new grid. `WithDoor` updates only the listed cells. Use a tick at least as large as the last door or link update. To recheck a segment after a door changes, call `Grid.Clear` on the new grid. It checks both neighbours at an exact corner.
+
+A step costs the mean of its two cells, one on plain ground. `Path.Cost` measures the original route before smoothing. `Grid.Find` charges every area like plain ground. Use `Grid.Query` for agent-specific costs.
+
+## When a route falls short
+
+- Check `Path.Partial` and `Path.Failure` before following a route. A blocked start or an endpoint outside a single grid gives no waypoints. For an unreachable goal, `Grid.Find` can return a usable prefix. To request that behaviour with `Grid.Query`, set `Closest`.
+- Searches expand at most 20,000 nodes by default. Raise `Query.Limit` for costly areas on large grids. Above 262,144 cells, grids skip region baking, so proving a goal unreachable can use the full budget.
+- [`Stitch`](stitch.go) joins adjacent door cells in world coordinates. `Bridge` joins nonadjacent cells by a link. Both rooms share one search budget. Keep the start in the first room and the goal in the second. If the second room has a zero `Grid` or the goal lies outside it, `Seam.Find` stops at the exit if it can reach it.
 
 ## Crowds
 

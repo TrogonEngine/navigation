@@ -643,6 +643,13 @@ func TestBridge(t *testing.T) {
 	q = nav.Query{Start: start, Goal: cell{X: 4, Z: 3}}
 	fails("goal blocked", up, q, nav.Failure{Reason: nav.GoalBlocked, Cell: q.Goal}, 0)
 
+	// A goal outside the second room leaves the path at the lift's entrance.
+	// Charging for the lift would also leave a hop without a landing cell.
+	if p := up.Find(start, cell{X: 12}); !p.Partial || p.Failure.Reason != nav.GoalBlocked ||
+		len(p.Cells) != 2 || p.Cells[1] != lift.From || len(p.Hops) != 0 || p.Cost != 8 {
+		t.Errorf("goal outside the room: %+v", p)
+	}
+
 	lift.TwoWay = false
 	if _, err := must(nav.Bridge(below, above, lift)).Reverse(); err == nil || !strings.Contains(err.Error(), "lift") {
 		t.Error("reversed a one-way link", err)
