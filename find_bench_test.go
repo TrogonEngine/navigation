@@ -51,3 +51,24 @@ func BenchmarkFindSparseCap(b *testing.B) {
 		}
 	}
 }
+
+// Scattered pillars over a 256×256 grid: long legs with steady detours.
+func BenchmarkFindField256(b *testing.B) {
+	const n = 256
+	var walls []nav.Rect
+	for z := 4; z < n-4; z += 8 {
+		for x := 4 + z%16/2; x < n-8; x += 11 {
+			walls = append(walls, nav.Rect{Min: nav.Cell{X: x, Z: z}, Max: nav.Cell{X: x + 3, Z: z + 5}})
+		}
+	}
+	g, err := nav.Bake(n, n, 0, walls)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if p := g.Find(nav.Cell{X: 1, Z: 1}, nav.Cell{X: n - 2, Z: n - 2}); p.Partial {
+			b.Fatal(p)
+		}
+	}
+}
