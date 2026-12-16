@@ -147,7 +147,7 @@ func (r *Search) join(p Path) {
 			cost = l.fixed()
 			r.path.Hops = append(r.path.Hops, Hop{Step: len(p.Cells) - 1, Link: -1, Kind: l.Kind})
 		}
-		r.path.Cost += float64(cost) / stepUnit
+		r.path.Cost += float64(float64(cost) / stepUnit)
 		next := r.q
 		next.Start, next.Limit = seam.entry, r.q.Limit-p.Expanded
 		r.room, r.s = seam.to, seam.to.begin(next)

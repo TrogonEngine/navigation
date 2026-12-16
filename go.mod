@@ -4,4 +4,4 @@ go 1.27
 
 toolchain go1.27.1
 
-require github.com/trogonengine/core v0.0.0-20261213010916-26ec47ad9a0d
+require github.com/trogonengine/core v0.1.0-alpha.4.0.20261216130042-df2b09c5d6de

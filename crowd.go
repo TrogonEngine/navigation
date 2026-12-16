@@ -17,7 +17,7 @@ type AgentState uint8
 const (
 	Idle    AgentState = iota // no route; gives way to others
 	Moving                    // following its route
-	Arrived                   // at the end, or packed around others who are
+	Arrived                   // at the end, or up against others who arrived there before
 	AtLink                    // waits at a Hop for gameplay; see Agent.Resume
 	Stuck                     // still trying, without progress for StuckAfter
 )
@@ -40,7 +40,8 @@ type Agent struct {
 	Next    int     // the waypoint ahead
 	State   AgentState
 	// Nearest is the least distance to the waypoint ahead so far, and
-	// Stalled the time since it last improved.
+	// Stalled the time since it last improved. Once Arrived, Nearest is how
+	// far from the end the agent stopped.
 	Nearest, Stalled float64
 }
 
@@ -139,10 +140,13 @@ type Crowd struct {
 // body is the part of an agent that others see, from before the step.
 type body struct {
 	at, v, goal           Point
+	ahead                 Point // its next waypoint
 	radius, speed, change float64
 	left                  float64 // to the goal, as the crow flies
+	halt                  float64 // seconds to stop from top speed
 	key                   [2]int32
 	arrived, fixed, bound bool // bound has a goal
+	rests, ends           bool // ends is at rest or on the last leg
 }
 
 type plan struct {
@@ -184,7 +188,9 @@ func NewCrowd(cfg CrowdConfig) (*Crowd, error) {
 // Step picks the velocity of every agent for the next dt seconds. The
 // outcome for an agent depends on the set of agents, not on their order.
 // Moving by that velocity never enters a blocked cell of the grid. An agent
-// that stands in one, say under a closed door, heads for open ground.
+// that stands in one, say under a closed door, heads for open ground. Those
+// Idle or Arrived step aside for others; one that has Arrived and is carried
+// more than twice its width away walks back.
 // Nothing changes when Step returns an error.
 func (c *Crowd) Step(g Grid, dt float64, agents []Agent) error {
 	if !(dt >= 1e-6 && dt <= 1) {
@@ -223,7 +229,7 @@ func (c *Crowd) gather(dt float64, agents []Agent) {
 	for _, k := range c.order {
 		a := &agents[k]
 		b := body{
-			at: a.Position, v: a.Velocity, radius: a.Radius, speed: a.MaxSpeed, change: float64(a.Acceleration * dt),
+			at: a.Position, v: a.Velocity, radius: a.Radius, speed: a.MaxSpeed, change: float64(a.Acceleration * dt), halt: max(dt, a.MaxSpeed/a.Acceleration),
 			arrived: a.State == Arrived, fixed: a.State == AtLink,
 		}
 		if l := b.v.len(); l > b.speed {
@@ -232,6 +238,10 @@ func (c *Crowd) gather(dt float64, agents []Agent) {
 		if b.bound = a.State != Idle; b.bound {
 			b.goal = a.Route.Points[len(a.Route.Points)-1]
 			b.left = b.goal.sub(b.at).len()
+		}
+		b.rests = a.State == Idle || b.arrived
+		if b.ends = b.rests; !b.rests {
+			b.ahead, b.ends = a.Route.Points[a.Next], a.Next == len(a.Route.Points)-1
 		}
 		c.reach, c.speed = max(c.reach, b.radius), max(c.speed, b.speed)
 		c.bodies = append(c.bodies, b)
@@ -294,24 +304,22 @@ func (c *Crowd) plan(g *Grid, dt float64, i int32, a *Agent) plan {
 		c.walls(g, dt, b, want)
 	}
 	hard := len(c.planes)
-	crowded := false
-	for _, n := range c.near {
-		o := &c.bodies[n.body]
-		share := .5
-		switch {
-		case o.fixed || o.joins(b) && o.leads(b, n.body, i):
-			share = 1
-		case o.joins(b) && n.dist2 > float64((b.radius+o.radius)*(b.radius+o.radius)):
-			continue // the other makes way
-		}
-		crowded = crowded || o.at.sub(b.at).dot(want) > 0 && !o.joins(b)
-		c.planes = append(c.planes, avoid(b.at, b.v, o.at, o.v, b.radius+o.radius, c.cfg.Horizon, dt, share, i < n.body))
-	}
+	crowded := c.others(g, dt, i, want, c.cfg.Horizon)
 	if crowded {
+		// Lean from where the walls let it go, or an agent that slides
+		// around a corner could turn back.
+		free := reach{top: b.speed, change: b.speed}
+		want, _ = solve(c.planes[:hard], &free, want, false)
 		want = sidestep(want, a.ID, b.speed)
 	}
 	r := reach{top: b.speed, now: b.v, change: b.change}
 	v, failed := solve(c.planes, &r, want, false)
+	if failed < len(c.planes) {
+		// Too dense to plan ahead: mind only those about to touch.
+		c.planes = c.planes[:hard]
+		c.others(g, dt, i, want, min(c.cfg.Horizon, 2*b.halt))
+		v, failed = solve(c.planes, &r, want, false)
+	}
 	if failed < len(c.planes) {
 		v, c.work = settle(c.planes, hard, failed, &r, v, c.work)
 	}
@@ -324,6 +332,53 @@ func (c *Crowd) plan(g *Grid, dt float64, i int32, a *Agent) plan {
 		p.v = g.slide(b.at, p.v, dt)
 	}
 	return p
+}
+
+// others bounds the velocity so that an agent keeps clear of those nearby for
+// horizon seconds. It reports whether any of them is in the way.
+func (c *Crowd) others(g *Grid, dt float64, i int32, want Point, horizon float64) bool {
+	b, crowded := &c.bodies[i], false
+	for _, n := range c.near {
+		o := &c.bodies[n.body]
+		share, v, horizon := .5, o.v, horizon
+		switch {
+		case o.fixed || o.joins(b) && o.leads(b, n.body, i):
+			share = 1
+		case o.joins(b):
+			// The other makes way. A wall may keep it from that, so before
+			// its last leg an agent watches out in time to stop.
+			if b.ends && n.dist2 > float64((b.radius+o.radius)*(b.radius+o.radius)) {
+				continue
+			}
+			horizon = min(horizon, b.halt)
+		case b.rests && !o.rests:
+			share, v = 1, c.push(g, o, b.at)
+		}
+		crowded = crowded || o.at.sub(b.at).dot(want) > 0 && !o.joins(b)
+		c.planes = append(c.planes, avoid(b.at, b.v, o.at, v, b.radius+o.radius, horizon, dt, share, i < n.body))
+	}
+	return crowded
+}
+
+// shove is the share of its top speed at which a mover held up makes agents
+// at rest give way. Faster ones run into each other.
+const shove = .25
+
+// push is the velocity that an agent at rest at some point gives way to: a
+// mover held up by others stands still, so it counts as walking on. One
+// that has to go around a corner first could need any way out, so it counts
+// as coming closer.
+func (c *Crowd) push(g *Grid, o *body, at Point) Point {
+	d := o.ahead.sub(o.at)
+	l := d.len()
+	if o.fixed || l < parallel || float64(2*o.v.dot(d)) >= float64(o.speed*l) {
+		return o.v
+	}
+	if !g.ClearLine(o.at, o.ahead) {
+		d = at.sub(o.at)
+		l = max(d.len(), parallel)
+	}
+	return d.times(shove * o.speed / l)
 }
 
 // sidestep leans a little to one side, always the same, so that agents who
@@ -374,12 +429,20 @@ func (c *Crowd) meet(g *Grid, i int32) {
 			}
 		}
 		c.near[k], c.near[least] = c.near[least], c.near[k]
-		if o := c.near[k]; g.ClearLine(b.at, c.bodies[o.body].at) {
+		if o := c.near[k]; g.sees(b.at, c.bodies[o.body].at) {
 			c.near[n] = o
 			n++
 		}
 	}
 	c.near = c.near[:n]
+}
+
+// sees reports whether an agent at one point has to mind one at the other.
+// Blocked cells hide agents from each other, except around a corner: there
+// they may be in touch before any straight line joins them.
+func (g *Grid) sees(a, b Point) bool {
+	p, q := a.Cell(), b.Cell()
+	return abs(p.X-q.X) <= 1 && abs(p.Z-q.Z) <= 1 || g.ClearLine(a, b)
 }
 
 // Bodies are in ID order, so their index breaks ties by ID.
@@ -391,12 +454,19 @@ func (n neighbour) before(o neighbour) bool {
 // corner of a cell the route goes around.
 const turnIn = .5
 
+// carried is how far, in radii, others may push an agent away from its goal
+// after it arrived, before it walks back.
+const carried = 4
+
 // follow tracks the route and returns the velocity towards it.
 func (c *Crowd) follow(g *Grid, dt float64, i int32, a *Agent, p *plan) Point {
+	b, points := &c.bodies[i], a.Route.Points
+	if p.state == Arrived && b.left > p.nearest+float64(carried*b.radius) {
+		p.state, p.nearest, p.stalled = Moving, unknown, 0
+	}
 	if p.state != Moving && p.state != Stuck {
 		return Point{}
 	}
-	b, points := &c.bodies[i], a.Route.Points
 	last := len(points) - 1
 	hop := func() bool {
 		for _, h := range a.Route.Hops {
@@ -445,7 +515,12 @@ func (c *Crowd) follow(g *Grid, dt float64, i int32, a *Agent, p *plan) Point {
 		p.stalled += dt
 	}
 	if p.state = Moving; p.stalled >= c.cfg.StuckAfter {
-		p.state = Stuck
+		// Held up by those who filled the goal, around a corner from it: this
+		// is as far as the road goes, unless a link comes first.
+		if p.state = Stuck; c.packed(b) && !slices.ContainsFunc(a.Route.Hops, func(h Hop) bool { return h.Step >= p.next }) {
+			p.state, p.nearest, p.stalled = Arrived, b.left, 0
+			return Point{}
+		}
 	}
 	if l < parallel {
 		return Point{}
@@ -475,7 +550,7 @@ func (c *Crowd) detour(g *Grid, at, target Point, p Profile) (Point, float64, bo
 		bend--
 	}
 	v, _ := s.get(s.route[bend])
-	return g.cell(s.route[bend]).Center(), s.path.Cost - float64(v.cost)/stepUnit, true
+	return g.cell(s.route[bend]).Center(), s.path.Cost - float64(float64(v.cost)/stepUnit), true
 }
 
 // queue looks at the agents in sight with the same goal. Those closer to
@@ -495,12 +570,29 @@ func (c *Crowd) queue(i int32, b *body, left float64) (room float64, there bool)
 			area += float64(o.radius * o.radius)
 		}
 		some = some || o.arrived
-		touching = touching || o.arrived && math.Sqrt(n.dist2) < float64(1.2*(b.radius+o.radius))
+		touching = touching || o.arrived && b.touches(o, n.dist2)
 	}
 	if area > 0 {
 		room = b.radius + math.Sqrt(area/packing)
 	}
 	return room, touching || some && left <= room+c.cfg.Tolerance
+}
+
+// packed reports whether an agent is in touch with one who has arrived at
+// the goal that both share.
+func (c *Crowd) packed(b *body) bool {
+	for _, n := range c.near {
+		o := &c.bodies[n.body]
+		if o.arrived && o.joins(b) && b.touches(o, n.dist2) {
+			return true
+		}
+	}
+	return false
+}
+
+// touches reports whether two agents are as good as in contact.
+func (b *body) touches(o *body, dist2 float64) bool {
+	return math.Sqrt(dist2) < float64(1.2*(b.radius+o.radius))
 }
 
 // joins reports whether two agents cannot both stand on their goals.
@@ -532,9 +624,9 @@ const skin = .01
 // along a wall free.
 func (c *Crowd) walls(g *Grid, dt float64, b *body, want Point) {
 	// Braking on both axes at once shares the acceleration.
-	change := b.change * .7
+	change := float64(b.change * .7)
 	fast := min(b.speed, b.v.len()+b.change)
-	far := min(skin+float64(fast*dt)+float64(fast*fast)*dt/(2*change), 16)
+	far := min(skin+float64(fast*dt)+float64(float64(fast*fast)*dt/(2*change)), 16)
 	lo := Point{b.at.X - far, b.at.Z - far}.Cell()
 	hi := Point{b.at.X + far, b.at.Z + far}.Cell()
 	own := b.at.Cell()
