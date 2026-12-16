@@ -28,6 +28,7 @@ The [example](example_test.go) adds mud, a jump and an agent that walks the path
 | To | Call |
 | --- | --- |
 | Find a path, or the way to the closest cell in reach | `Grid.Find` |
+| Make the grid of terrain, with its cliffs and water | `BakeTerrain` |
 | Open and close doors | `Grid.WithDoor` |
 | Price ground per agent, or forbid it | `Grid.WithAreas`, `NewProfile`, `Grid.Query` |
 | Add jumps, ladders and teleports, one-way or both ways | `Grid.WithLinks`, `Grid.WithLink`; `Path.Hops` says where to play the action |
