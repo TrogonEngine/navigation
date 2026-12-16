@@ -556,7 +556,7 @@ func (s *search) pull() {
 			from, _ := s.get(last)
 			var cost float64
 			cost, ok = g.trace(out[len(out)-1].Center(), c.Center(), &s.rates)
-			ok = ok && within(cost, float64(v.cost-from.cost)/stepUnit)
+			ok = ok && within(cost, float64(float64(v.cost-from.cost)/stepUnit))
 		}
 		if !ok {
 			last = at(i - 1)
