@@ -15,6 +15,14 @@ type Room struct {
 }
 
 func (r Room) local(c Cell) Cell { return Cell{c.X - r.Origin.X, c.Z - r.Origin.Z} }
+
+// Every cell of a loaded room must be representable in world coordinates.
+func (r Room) contains(c Cell) bool {
+	return r.Grid.inside(r.local(c)) &&
+		r.Origin.X <= math.MaxInt-(r.Grid.width-1) &&
+		r.Origin.Z <= math.MaxInt-(r.Grid.height-1)
+}
+
 func (r Room) world(p Path) Path {
 	shift := func(c *Cell) { c.X += r.Origin.X; c.Z += r.Origin.Z }
 	for i := range p.Cells {
@@ -42,10 +50,10 @@ type Seam struct {
 	link        *Link // nil for a doorway
 }
 
-// Stitch connects two adjacent walkable cells in world coordinates.
-// A closed door may become walkable in a later grid snapshot.
+// Stitch connects adjacent door cells in world coordinates. Find checks
+// whether they are open. Stitch again after loading a room or changing a door.
 func Stitch(from, to Room, exit, entry Cell) (Seam, error) {
-	if distance(exit, entry) != 1 {
+	if !adjacent(exit, entry) {
 		return Seam{}, fmt.Errorf("invalid navigation seam %v to %v", exit, entry)
 	}
 	return join(from, to, exit, entry, nil)
@@ -61,7 +69,7 @@ func Bridge(from, to Room, l Link) (Seam, error) {
 }
 
 func join(from, to Room, exit, entry Cell, l *Link) (Seam, error) {
-	if from.Grid.width == 0 || !from.Grid.inside(from.local(exit)) || (to.Grid.width != 0 && !to.Grid.inside(to.local(entry))) {
+	if !from.contains(exit) || (to.Grid.width != 0 && !to.contains(entry)) {
 		return Seam{}, fmt.Errorf("invalid navigation seam %v to %v", exit, entry)
 	}
 	return Seam{from, to, exit, entry, l}, nil
@@ -140,6 +148,12 @@ func (r *Search) join(p Path) {
 		far.resolve(&b, r.q.Profile)
 		if far.at(&b, b.index(entry)) < 0 {
 			r.path.Partial, r.path.Failure = true, Failure{Reason: Forbidden, Cell: seam.entry, Area: b.Area(entry)}
+			break
+		}
+		// A goal outside the second room yields no landing cell, so the
+		// route ends here without a crossing charge or a dangling hop.
+		if !b.inside(seam.to.local(r.q.Goal)) {
+			fail(GoalBlocked, r.q.Goal)
 			break
 		}
 		cost := int64(near.at(&a, a.index(exit))) + int64(far.at(&b, b.index(entry)))
