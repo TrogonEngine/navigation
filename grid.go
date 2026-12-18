@@ -207,6 +207,9 @@ func (v *visits) set(c Cell, n visit) {
 	v.dense[c.Z*v.width+c.X] = denseVisit{v.stamp, n}
 }
 
+// Find returns smoothed waypoints, stopping short if the goal is
+// unreachable or the search runs out of expansions. A blocked start
+// or an endpoint outside the grid yields a partial path with no cells.
 func (g Grid) Find(start, end Cell) Path {
 	return g.find(start, end, MaxExpansions)
 }

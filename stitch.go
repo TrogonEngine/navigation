@@ -2,7 +2,10 @@
 
 package nav
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 // Room locates an immutable grid on the shared cell lattice. A zero Grid
 // retains the destination door location while the sub-scene is unloaded.
@@ -13,6 +16,13 @@ type Room struct {
 
 func (r Room) local(c Cell) Cell { return Cell{c.X - r.Origin.X, c.Z - r.Origin.Z} }
 
+// Every cell of a loaded room must be representable in world coordinates.
+func (r Room) contains(c Cell) bool {
+	return r.Grid.inside(r.local(c)) &&
+		r.Origin.X <= math.MaxInt-(r.Grid.width-1) &&
+		r.Origin.Z <= math.MaxInt-(r.Grid.height-1)
+}
+
 // Seam keeps the two door cells as explicit waypoints. Smoothing across
 // the join could otherwise cut through a wall beside the doorway.
 type Seam struct {
@@ -20,10 +30,13 @@ type Seam struct {
 	exit, entry Cell
 }
 
-// Stitch connects two adjacent walkable cells in world coordinates.
-// A closed door may become walkable in a later grid snapshot.
+// Stitch connects adjacent door cells in world coordinates. Find checks
+// whether they are open. Stitch again after loading a room or changing a door.
 func Stitch(from, to Room, exit, entry Cell) (Seam, error) {
-	if from.Grid.width == 0 || !from.Grid.inside(from.local(exit)) || (to.Grid.width != 0 && !to.Grid.inside(to.local(entry))) || distance(exit, entry) != 1 {
+	// Subtracting arbitrary world coordinates can wrap from MaxInt to MinInt.
+	next := func(a, b int) bool { return a < b && a+1 == b || b < a && b+1 == a }
+	adjacent := exit.X == entry.X && next(exit.Z, entry.Z) || exit.Z == entry.Z && next(exit.X, entry.X)
+	if !adjacent || !from.contains(exit) || (to.Grid.width != 0 && !to.contains(entry)) {
 		return Seam{}, fmt.Errorf("invalid navigation seam %v to %v", exit, entry)
 	}
 	return Seam{from, to, exit, entry}, nil
