@@ -117,7 +117,10 @@ func (g Grid) Clear(a, b Cell) bool { return g.Open(a) && g.Open(b) && g.clear(a
 
 // clear is Clear between two open cells. The walk never leaves their
 // bounding box, so it needs no bounds of its own.
-func (g *Grid) clear(a, b Cell) bool {
+func (g *Grid) clear(a, b Cell) bool { return g.traceCells(a, b, nil) }
+
+// traceCells optionally records the interior cells crossed after a.
+func (g *Grid) traceCells(a, b Cell, cells *[]Cell) bool {
 	nx, nz := abs(b.X-a.X), abs(b.Z-a.Z)
 	sx, sz := cmp.Compare(b.X, a.X), cmp.Compare(b.Z, a.Z)*g.width
 	at := g.index(a)
@@ -140,6 +143,9 @@ func (g *Grid) clear(a, b Cell) bool {
 		d += step
 		if g.blocked[at] {
 			return false
+		}
+		if cells != nil {
+			*cells = append(*cells, g.cell(int32(at)))
 		}
 	}
 	return true

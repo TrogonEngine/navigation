@@ -104,8 +104,9 @@ func (g *Grid) trace(a, b Point, r *rates) (float64, bool) {
 // Trail is a Path in continuous coordinates. A Hop leads from Points[Step]
 // to the next point.
 type Trail struct {
-	Points []Point
-	Hops   []Hop
+	Points     []Point
+	Hops       []Hop
+	SingleFile []int // Indices of waiting bays, followed by two mouths and an exit bay.
 }
 
 // Smooth pulls a path taut between two points in its first and last cells.
