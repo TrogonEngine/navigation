@@ -103,10 +103,18 @@ func abs(n int) int {
 }
 func distance(a, b Cell) int { return abs(a.X-b.X) + abs(a.Z-b.Z) }
 
+// In world coordinates, subtracting opposite ends of the int range
+// would make them look one cell apart.
+func adjacent(a, b Cell) bool {
+	next := func(x, y int) bool { return x < y && x+1 == y || y < x && y+1 == x }
+	return a.X == b.X && next(a.Z, b.Z) || a.Z == b.Z && next(a.X, b.X)
+}
+
 // Find returns a shortest route by enabled links and open cells, charging
-// every area like plain ground. Without a whole route it leads to the
-// reachable cell closest to end. Use Query for area costs and for failures
-// that should not cost a search.
+// every area like plain ground. A blocked start or an endpoint outside the
+// grid yields a partial path with no cells. Otherwise it tries to get as
+// close as possible within MaxExpansions. Use Query for area costs and
+// for failures that should not cost a search.
 func (g Grid) Find(start, end Cell) Path {
 	return g.Query(Query{Start: start, Goal: end, Closest: true})
 }

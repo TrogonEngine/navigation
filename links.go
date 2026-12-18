@@ -21,7 +21,7 @@ type Link struct {
 }
 
 func (l Link) check() error {
-	if d := distance(l.From, l.To); d < 2 {
+	if l.From == l.To || adjacent(l.From, l.To) {
 		return fmt.Errorf("%v and %v are the same or adjacent", l.From, l.To)
 	}
 	if !(l.Cost > 0 && l.Cost <= 1e6) {

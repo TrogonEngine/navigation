@@ -205,6 +205,10 @@ func TestStitchAtWorldBoundary(t *testing.T) {
 	if _, err := nav.Stitch(edge, far, edge.Origin, far.Origin); err == nil {
 		t.Error("connected opposite ends of the world")
 	}
+	link := nav.Link{Kind: "portal", From: edge.Origin, To: far.Origin, Cost: 1}
+	if _, err := nav.Bridge(edge, far, link); err != nil {
+		t.Errorf("rejected a long link: %v", err)
+	}
 	edge.Grid, err = nav.Bake(2, 1, 0, nil)
 	if err != nil {
 		t.Fatal(err)
