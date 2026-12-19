@@ -140,6 +140,16 @@ func (g Grid) Smooth(p Path, profile Profile, from, to Point) (Trail, error) {
 			if end = p.Hops[i].Step; end < first || end >= last {
 				return Trail{}, fmt.Errorf("smooth: hop %d at waypoint %d out of order", i, end)
 			}
+			h := p.Hops[i]
+			if g.links == nil || h.Link < 0 || h.Link >= len(g.links.links) {
+				return Trail{}, fmt.Errorf("smooth: hop %d has no link %d", i, h.Link)
+			}
+			l := g.links.links[h.Link]
+			src, dst := p.Cells[end], p.Cells[end+1]
+			if l.Disabled || l.Kind != h.Kind || !profile.takes(l.Kind) ||
+				!(l.From == src && l.To == dst || l.TwoWay && l.From == dst && l.To == src) {
+				return Trail{}, fmt.Errorf("smooth: hop %d from %v to %v is no longer usable", i, src, dst)
+			}
 			b = p.Cells[end].Center()
 		}
 		var err error
@@ -180,7 +190,17 @@ func (s Seam) Smooth(p Path, profile Profile, from, to Point) (Trail, error) {
 		}
 	}
 	if len(far.Cells) == 0 {
+		if len(bridge)+len(far.Hops) != 0 {
+			return Trail{}, fmt.Errorf("smooth: hop past the end of the path")
+		}
 		return s.from.smooth(near, profile, from, to)
+	}
+	if l := s.link; l != nil {
+		if len(bridge) != 1 || bridge[0].Link != -1 || bridge[0].Kind != l.Kind || l.Disabled || !profile.takes(l.Kind) {
+			return Trail{}, fmt.Errorf("smooth: bridge %q is no longer usable", l.Kind)
+		}
+	} else if len(bridge) != 0 {
+		return Trail{}, fmt.Errorf("smooth: unexpected hop across a doorway")
 	}
 	a, err := s.from.smooth(near, profile, from, s.exit.Center())
 	if err != nil {
@@ -254,7 +274,7 @@ func (s *puller) pull(out []Point, cells []Cell, a, b Point) ([]Point, error) {
 	out = append(out, a)
 	s.beads = append(s.beads[:0], bead{at: a})
 	if len(corners) == 1 {
-		if !s.g.Open(a.Cell()) {
+		if !s.g.Open(a.Cell()) || s.rates.at(s.g, s.g.index(a.Cell())) < 0 {
 			return nil, fmt.Errorf("smooth: %v is blocked", a.Cell())
 		}
 		return out, nil
