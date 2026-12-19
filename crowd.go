@@ -24,7 +24,7 @@ const (
 
 // Agent is one member of a Crowd. The caller owns it, so saving and
 // restoring agents saves and restores the whole simulation. Step writes
-// Velocity, State, Next, Nearest and Stalled. Distances are in cells and
+// Velocity, State, Next, Nearest, Stalled, Waiting and Batch. Distances are in cells and
 // times in seconds.
 type Agent struct {
 	ID       uuid.UUID // stable: it orders the agents and breaks ties
@@ -43,6 +43,8 @@ type Agent struct {
 	// Stalled the time since it last improved. Once Arrived, Nearest is how
 	// far from the end the agent stopped.
 	Nearest, Stalled float64
+	Waiting          float64 // seconds queued for the next single-file passage
+	Batch            uint8   // position in the active group, zero outside it
 }
 
 // unknown is Nearest before the first look. Unlike infinity it fits in JSON.
@@ -50,6 +52,7 @@ const unknown = math.MaxFloat64
 
 // Follow starts a route from its first point.
 func (a *Agent) Follow(t Trail) {
+	a.Waiting, a.Batch = 0, 0
 	a.Route, a.Next, a.Nearest, a.Stalled = t, 0, unknown, 0
 	if a.State = Moving; len(t.Points) == 0 {
 		a.State = Idle
@@ -81,6 +84,9 @@ func (a *Agent) Resume() {
 func (a *Agent) Advance(dt float64) { a.Position = a.Position.plus(dt, a.Velocity) }
 
 func (a *Agent) check() error {
+	if err := a.checkGates(); err != nil {
+		return err
+	}
 	finite := func(v, least float64) bool { return v >= least && v <= 1e4 }
 	switch {
 	case !a.Position.valid():
@@ -116,6 +122,7 @@ type CrowdConfig struct {
 	Neighbors  int     // how many of the nearest agents each one avoids [12]
 	Tolerance  float64 // how near the last waypoint counts as there, in cells [0.05]
 	StuckAfter float64 // seconds without progress before an agent is Stuck [2]
+	Padding    float64 // extra clearance around each agent when avoiding others, in cells [0]
 }
 
 // Crowd steers agents along their routes around each other. It holds only
@@ -123,6 +130,7 @@ type CrowdConfig struct {
 // not from several goroutines at once.
 type Crowd struct {
 	cfg    CrowdConfig
+	gates  []gate
 	bodies []body
 	order  []int32 // agent index of each body
 	plans  []plan
@@ -139,6 +147,9 @@ type Crowd struct {
 
 // body is the part of an agent that others see, from before the step.
 type body struct {
+	batch                 uint8
+	gate                  int
+	admit                 bool
 	at, v, goal           Point
 	ahead                 Point // its next waypoint
 	radius, speed, change float64
@@ -150,6 +161,7 @@ type body struct {
 }
 
 type plan struct {
+	waiting float64
 	v       Point
 	next    int
 	state   AgentState
@@ -168,7 +180,7 @@ func NewCrowd(cfg CrowdConfig) (*Crowd, error) {
 		name  string
 		value *float64
 		def   float64
-	}{{"horizon", &cfg.Horizon, 1.5}, {"tolerance", &cfg.Tolerance, .05}, {"stuck time", &cfg.StuckAfter, 2}} {
+	}{{"horizon", &cfg.Horizon, 1.5}, {"tolerance", &cfg.Tolerance, .05}, {"stuck time", &cfg.StuckAfter, 2}, {"padding", &cfg.Padding, 0}} {
 		if !(*f.value >= 0 && *f.value <= 1e3) {
 			return nil, fmt.Errorf("crowd: invalid %s %v", f.name, *f.value)
 		}
@@ -212,12 +224,19 @@ func (c *Crowd) Step(g Grid, dt float64, agents []Agent) error {
 		}
 	}
 	c.gather(dt, agents)
+	c.admit(&g, agents)
 	c.plans = c.plans[:0]
 	for i, k := range c.order {
 		c.plans = append(c.plans, c.plan(&g, dt, int32(i), &agents[k]))
 	}
 	for i, k := range c.order {
 		a, p := &agents[k], &c.plans[i]
+		a.Waiting = p.waiting
+		b := &c.bodies[i]
+		a.Batch = 0
+		if b.crossing(p.next) {
+			a.Batch = b.batch
+		}
 		a.Velocity, a.Next, a.State, a.Nearest, a.Stalled = p.v, p.next, p.state, p.nearest, p.stalled
 	}
 	return nil
@@ -229,7 +248,7 @@ func (c *Crowd) gather(dt float64, agents []Agent) {
 	for _, k := range c.order {
 		a := &agents[k]
 		b := body{
-			at: a.Position, v: a.Velocity, radius: a.Radius, speed: a.MaxSpeed, change: float64(a.Acceleration * dt), halt: max(dt, a.MaxSpeed/a.Acceleration),
+			at: a.Position, v: a.Velocity, radius: a.Radius + c.cfg.Padding, speed: a.MaxSpeed, change: float64(a.Acceleration * dt), halt: max(dt, a.MaxSpeed/a.Acceleration),
 			arrived: a.State == Arrived, fixed: a.State == AtLink,
 		}
 		if l := b.v.len(); l > b.speed {
@@ -305,7 +324,7 @@ func (c *Crowd) plan(g *Grid, dt float64, i int32, a *Agent) plan {
 	}
 	hard := len(c.planes)
 	crowded := c.others(g, dt, i, want, c.cfg.Horizon)
-	if crowded {
+	if crowded && !b.crossing(p.next) && p.next != b.gate {
 		// Lean from where the walls let it go, or an agent that slides
 		// around a corner could turn back.
 		free := reach{top: b.speed, change: b.speed}
@@ -479,6 +498,9 @@ func (c *Crowd) follow(g *Grid, dt float64, i int32, a *Agent, p *plan) Point {
 	for p.next < last && !hop() {
 		at, after := points[p.next], points[p.next+1]
 		away := b.at.sub(at)
+		if p.next == b.gate && !b.admit || b.crossing(p.next) && away.len() > gateTolerance {
+			break
+		}
 		if !after.valid() || away.len() > turnIn && away.dot(after.sub(at)) <= 0 || !g.ClearLine(b.at, after) {
 			break
 		}
@@ -489,11 +511,26 @@ func (c *Crowd) follow(g *Grid, dt float64, i int32, a *Agent, p *plan) Point {
 	d := target.sub(b.at)
 	l := d.len()
 	stop := p.next == last || hop()
+	if b.crossing(p.next) || p.next == b.gate {
+		stop = true
+		if p.next == b.gate {
+			// Wait behind the person ahead in the approach lane, keeping
+			// the other lane clear for people leaving the passage.
+			if hold, ok := c.behind(g, i, a); ok {
+				d = hold.sub(b.at)
+				l = d.len()
+				target = hold
+				p.waiting = a.Waiting + dt
+			} else if l < 2 {
+				p.waiting = a.Waiting + dt
+			}
+		}
+	}
 	room, there := 0., false
 	if p.next == last {
 		room, there = c.queue(i, b, l)
 	}
-	if stop && (l <= c.cfg.Tolerance || there) {
+	if (p.next == last || hop()) && (l <= c.cfg.Tolerance || there) {
 		p.nearest, p.stalled = l, 0
 		if p.state = Arrived; p.next < last {
 			p.state = AtLink
@@ -509,7 +546,7 @@ func (c *Crowd) follow(g *Grid, dt float64, i int32, a *Agent, p *plan) Point {
 			left, stop = l+rest, false
 		}
 	}
-	if left < p.nearest-min(.1, p.nearest/4) {
+	if p.waiting > 0 || left < p.nearest-min(.1, p.nearest/4) {
 		p.nearest, p.stalled = left, 0
 	} else {
 		p.stalled += dt
