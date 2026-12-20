@@ -56,6 +56,10 @@ The [example](example_test.go) adds mud, a jump and an agent that walks the path
 | Spread a search over several ticks | `Grid.Search`, then `Search.Step(n)`; the path is the one `Query` gives |
 | Keep the fewest waypoints, in continuous coordinates | `Grid.Smooth` |
 | Walk many agents around each other | `NewCrowd`, `Crowd.Step` |
+| Bake a navigation mesh from level geometry | `BakeMesh`; `colliders.Solid` and `colliders.Ground` convert physics colliders |
+| Re-bake the tiles a moved collider reaches | `Mesh.Rebake` |
+| Find a path, cast a ray or snap a point on a mesh | `MeshQuery.Find`, `MeshQuery.Raycast`, `Mesh.Nearest` |
+| Reuse recent corridors | `NewPathCache`, `MeshQuery.Cache` |
 
 ## Grids and costs
 
@@ -123,6 +127,33 @@ person.Follow(route)
 The planner looks for straight, one-cell-wide passages with room for a turn at both ends. Each approach needs two open rows of three cells across the path. The waiting bay sits to one side of the opening to keep the exit clear. Other stretches use ordinary steering. This planner accepts radii above zero and up to 0.45 cells, leaving room to turn. Use `Smooth` for links and weighted ground. The grid still defines clearance from walls. For extra separation between neighbours set `CrowdConfig.Padding` in cells per agent.
 
 The front of the longest-waiting line enters first, with ties broken by stable ID. Up to four people follow in a group. An opposing line ready at handover gets the next turn. A fixed occupant or a closed cell blocks admission. A person may spend considerable time waiting at a busy passage. `Agent.Waiting` counts seconds in the approach queue, and `Agent.Batch` records the position in the active group. Save both with the route and the other agent fields. Recheck connectivity if the grid changes, and let a queue resume when temporary obstacles move.
+
+## Navigation meshes
+
+A [Mesh](navmesh.go) covers the ground of a 3D level with convex polygons, for one size of agent. [`BakeMesh`](navmesh.go) builds it from `Solid`s: boxes, spheres, capsules, triangle meshes and height fields, each placed by a `Transform`. The [colliders](colliders/colliders.go) package makes them from the static colliders and grounds of the physics contract. Triggers and kinematic colliders are left out.
+
+~~~go
+mesh, err := nav.BakeMesh(nav.MeshConfig{
+    Bounds:   nav.Bounds{Min: nav.Vec3{Y: -1}, Max: nav.Vec3{X: 64, Y: 8, Z: 64}},
+    CellSize: 0.1, CellHeight: 0.1,
+    AgentRadius: 0.3, AgentHeight: 1.8, MaxClimb: 0.35, MaxSlope: math.Pi / 4,
+}, solids)
+if err != nil { return err }
+query := nav.MeshQuery{Profile: guard, Cache: nav.NewPathCache(64)}
+path := query.Find(mesh, from, to)
+if path.Partial {
+    return fmt.Errorf("no way to %v (%v)", to, path.Reason)
+}
+walk(path.Points) // corners, both ends included
+~~~
+
+The bake works as Recast does. It voxelizes the solids, then keeps the tops that are flat enough, have room above for the agent and lie beyond its radius from any edge. A step no higher than `MaxClimb` joins two tops; anything higher is a wall or a drop. The remaining ground splits into regions, and their simplified outlines become polygons of up to six corners. Walls keep the agent's radius from solids, give or take a cell and `MaxEdgeError` cells. A mesh face counts as ground on the side from which its corners turn counter-clockwise, as in glTF. Give a solid an `Area` to price its top through a `Profile`, or mark it `Unwalkable` to keep agents off it.
+
+The mesh is baked in square tiles of `TileSize` cells. When a collider moves, is added or is removed, call `Rebake` with all the solids and the bounds of the change: before and after a move. It rebuilds only the tiles in reach and returns a new mesh, leaving the old one as it was. The same solids and configuration bake the same bytes of `MarshalBinary` on every processor, and a rebaked tile matches a fresh bake.
+
+`MeshQuery.Find` snaps both ends to the mesh within `Extents`, runs A* over the polygons, and pulls a string through the corridor. Corners of the path touch walls and polygon corners. A path that cannot reach the goal ends at the closest point the search reached; `Reason` says why. Searches start and end at the centres of their polygons, so the corridor depends on the two polygons alone. A `PathCache` reuses it for any points in the same pair, until a tile the search touched is rebaked. A query reuses its memory, so a warm one allocates nothing. Use one query per goroutine.
+
+Not yet built: links for jumps, ladders and doors between polygons; obstacles that move without a rebake; a detail mesh, so heights inside a polygon that spans a bend between a slope and flat ground are only approximate; crowds on meshes; and loading a mesh from its bytes.
 
 ## Test
 

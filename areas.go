@@ -128,16 +128,22 @@ type rates struct {
 }
 
 func (r *rates) resolve(g *Grid, p Profile) {
+	var kinds []string
+	if g.areas != nil {
+		kinds = g.areas.kinds
+	}
+	r.resolveKinds(kinds, p)
+}
+
+// resolveKinds prices the kinds of a grid or a mesh, kinds[0] being
+// unmarked ground. Nil kinds hold only unmarked ground.
+func (r *rates) resolveKinds(kinds []string, p Profile) {
 	r.lowest, r.even = unit, true
 	r.of[0] = unit
-	n := 1
-	if g.areas != nil {
-		n = len(g.areas.kinds)
-	}
-	for k := range n {
+	for k := range max(1, len(kinds)) {
 		name := ""
 		if k > 0 {
-			name = g.areas.kinds[k]
+			name = kinds[k]
 		}
 		rate := int32(unit)
 		if i, ok := slices.BinarySearchFunc(p.areas, name, func(a areaRate, kind string) int { return cmp.Compare(a.kind, kind) }); ok {
