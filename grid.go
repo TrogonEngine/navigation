@@ -4,7 +4,8 @@
 // Searches use deterministic four-neighbour A* and a conservative
 // supercover test for smoothing. Each grid covers one walkable elevation.
 // Areas price the ground per agent profile, links join cells that are not
-// adjacent, and a Crowd steers many agents along the resulting paths.
+// adjacent, and a Crowd steers many agents along the resulting paths. A
+// Mesh covers a 3D level instead, with convex polygons baked from solids.
 package nav
 
 import (
