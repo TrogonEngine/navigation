@@ -373,6 +373,27 @@ func ledge(t *testing.T) (nav.Grid, []nav.Link) {
 	return must(g.WithLinks(links)), links
 }
 
+func TestSmoothRechecksLinks(t *testing.T) {
+	g, links := ledge(t)
+	a, b := links[0].From.Center(), links[0].To.Center()
+	p := g.Find(a.Cell(), b.Cell())
+	check := func(grid nav.Grid, profile nav.Profile, allowed bool) {
+		t.Helper()
+		_, err := grid.Smooth(p, profile, a, b)
+		if (err == nil) != allowed {
+			t.Errorf("allowed = %t, Smooth error = %v", allowed, err)
+		}
+	}
+	check(g, nav.Profile{}, true)
+	check(g, must(nav.NewProfile(nil, "jump")), false)
+	check(must(g.WithLink(1, 0, false)), nav.Profile{}, false)
+	check(must(g.WithLinks(nil)), nav.Profile{}, false)
+	links[0].From, links[0].To = links[0].To, links[0].From
+	check(must(g.WithLinks(links)), nav.Profile{}, false)
+	links[0].TwoWay = true
+	check(must(g.WithLinks(links)), nav.Profile{}, true)
+}
+
 func TestLinks(t *testing.T) {
 	g, _ := ledge(t)
 	left, right := cell{X: 0, Z: 1}, cell{X: 8, Z: 1}

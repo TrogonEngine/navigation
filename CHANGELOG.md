@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.0-alpha.4 - 2026-12-19
+
+### Changed
+
+- Route crowds through single-file and multi-level passages ([#15](https://github.com/TrogonEngine/navigation/pull/15))
+- Connect Trogon Navigation to the GitHub Pages guides ([#16](https://github.com/TrogonEngine/navigation/pull/16))
+
+[Full comparison](https://github.com/TrogonEngine/navigation/compare/v0.1.0-alpha.3...v0.1.0-alpha.4)
+
 ## v0.1.0-alpha.3 - 2026-12-16
 
 ### Added
