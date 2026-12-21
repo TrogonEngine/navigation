@@ -10,6 +10,16 @@ go get github.com/trogonengine/navigation@latest
 
 Needs Go 1.27 or later. The package name is `nav`.
 
+## Route a guard across a wall
+
+Run this [example](example_test.go) from the repository root with Go 1.27 or later.
+
+```sh
+go test -v -run '^Example$' .
+```
+
+The guard avoids expensive mud and jumps over the wall. The return path is unreachable because the jump only goes one way.
+
 ## Find a path
 
 This room has a wall down column 2. Its only opening is at row 2. Closing that cell changes the route for the next search and leaves the original grid available to searches already in progress.
