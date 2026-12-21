@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.0-alpha.5 - 2026-12-21
+
+### Changed
+
+- Check navigation seams at extreme world coordinates ([#14](https://github.com/TrogonEngine/navigation/pull/14))
+
+[Full comparison](https://github.com/TrogonEngine/navigation/compare/v0.1.0-alpha.4...v0.1.0-alpha.5)
+
 ## v0.1.0-alpha.4 - 2026-12-19
 
 ### Changed
