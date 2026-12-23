@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.2 - 2026-12-23
+
+### Performance
+
+- perf: rebake tiles from what reaches them ([#27](https://github.com/TrogonEngine/navigation/pull/27))
+- perf: find crowd neighbours without sorting everyone in range ([#24](https://github.com/TrogonEngine/navigation/pull/24))
+- perf: pool searches, relabel doors faster and reject unreachable goals on large grids ([#23](https://github.com/TrogonEngine/navigation/pull/23))
+
+### Changed
+
+- chore: ignore build output, caches and local settings ([#25](https://github.com/TrogonEngine/navigation/pull/25))
+
+[Full comparison](https://github.com/TrogonEngine/navigation/compare/v0.1.1...v0.1.2)
+
 ## v0.1.1 - 2026-12-23
 
 ### Fixed
