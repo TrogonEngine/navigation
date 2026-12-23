@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.1 - 2026-12-23
+
+### Fixed
+
+- fix(ci): reject version downgrades and start checks for generated PRs ([#21](https://github.com/TrogonEngine/navigation/pull/21))
+
+### Changed
+
+- Test reciprocal avoidance against brute force ([#20](https://github.com/TrogonEngine/navigation/pull/20))
+
+[Full comparison](https://github.com/TrogonEngine/navigation/compare/v0.1.0...v0.1.1)
+
 ## v0.1.0 - 2026-12-21
 
 ### Changed
