@@ -135,12 +135,12 @@ type Crowd struct {
 	order  []int32 // agent index of each body
 	plans  []plan
 	table  []int32 // spans of cells by hash
-	cells  []int32
+	cells  []spot
 	size   float64 // of a hash cell
 	reach  float64 // the largest radius and speed in the crowd
 	speed  float64
 
-	near         []neighbour
+	near, later  []neighbour
 	planes, work []halfPlane
 	way          search
 }
@@ -167,6 +167,14 @@ type plan struct {
 	state   AgentState
 	nearest float64
 	stalled float64
+}
+
+// spot is what the search for neighbours reads of a body, packed so that a
+// scan stays in the cache.
+type spot struct {
+	at   Point
+	key  [2]int32
+	body int32
 }
 
 type neighbour struct {
@@ -213,9 +221,12 @@ func (c *Crowd) Step(g Grid, dt float64, agents []Agent) error {
 			return fmt.Errorf("crowd: agent %v: %w", agents[i].ID, err)
 		}
 	}
-	c.order = c.order[:0]
-	for i := range agents {
-		c.order = append(c.order, int32(i))
+	// The order of the last step often still holds, and sorts faster then.
+	if len(c.order) != len(agents) {
+		c.order = c.order[:0]
+		for i := range agents {
+			c.order = append(c.order, int32(i))
+		}
 	}
 	slices.SortFunc(c.order, func(a, b int32) int { return bytes.Compare(agents[a].ID[:], agents[b].ID[:]) })
 	for i := 1; i < len(c.order); i++ {
@@ -282,9 +293,10 @@ func (c *Crowd) gather(dt float64, agents []Agent) {
 	// Filling from the back leaves every span in ID order and its start in
 	// the table.
 	for i := n - 1; i >= 0; i-- {
-		s := c.slot(c.bodies[i].key)
+		b := &c.bodies[i]
+		s := c.slot(b.key)
 		c.table[s]--
-		c.cells[c.table[s]] = int32(i)
+		c.cells[c.table[s]] = spot{b.at, b.key, int32(i)}
 	}
 }
 
@@ -419,41 +431,105 @@ func sidestep(v Point, id uuid.UUID, top float64) Point {
 // meet lists the nearest agents in sight, by distance and then ID.
 func (c *Crowd) meet(g *Grid, i int32) {
 	b := &c.bodies[i]
-	c.near = c.near[:0]
 	far := b.radius + c.reach + float64(c.cfg.Horizon*(b.speed+c.speed))
 	lo, hi := c.key(b.at.sub(Point{far, far})), c.key(b.at.add(Point{far, far}))
-	for z := lo[1]; z <= hi[1]; z++ {
-		for x := lo[0]; x <= hi[0]; x++ {
-			key := [2]int32{x, z}
-			s := c.slot(key)
-			for _, j := range c.cells[c.table[s]:c.table[s+1]] {
-				o := &c.bodies[j]
-				if j == i || o.key != key {
-					continue
-				}
-				gap := o.at.sub(b.at)
-				if d := gap.dot(gap); d < float64(far*far) {
-					c.near = append(c.near, neighbour{d, j})
-				}
-			}
+	// Everyone nearer than the size of a hash cell is in the cells around
+	// its own. In a dense crowd they are enough. The margin covers the
+	// rounding of keys.
+	const margin = .999
+	near2, far2 := float64(c.size*margin)*float64(c.size*margin), float64(far*far)
+	in := [2]int32{max(lo[0], b.key[0]-1), max(lo[1], b.key[1]-1)}
+	out := [2]int32{min(hi[0], b.key[0]+1), min(hi[1], b.key[1]+1)}
+	c.near, c.later = c.near[:0], c.later[:0]
+	for z := in[1]; z <= out[1]; z++ {
+		for x := in[0]; x <= out[0]; x++ {
+			c.scan(i, [2]int32{x, z}, near2, far2)
 		}
 	}
-	// Sight costs more than distance, so test it from the nearest one on.
-	n := 0
-	for k := 0; k < len(c.near) && n < c.cfg.Neighbors; k++ {
-		least := k
-		for j := k + 1; j < len(c.near); j++ {
-			if c.near[j].before(c.near[least]) {
-				least = j
+	n := c.look(g, b.at, 0)
+	if n < c.cfg.Neighbors {
+		for z := lo[1]; z <= hi[1]; z++ {
+			for x := lo[0]; x <= hi[0]; x++ {
+				if x < in[0] || x > out[0] || z < in[1] || z > out[1] {
+					c.scan(i, [2]int32{x, z}, near2, far2)
+				}
 			}
 		}
-		c.near[k], c.near[least] = c.near[least], c.near[k]
-		if o := c.near[k]; g.sees(b.at, c.bodies[o.body].at) {
+		// All of these are farther than those before.
+		c.near = append(c.near[:n], c.later...)
+		n = c.look(g, b.at, n)
+	}
+	c.near = c.near[:n]
+}
+
+// scan files the bodies of a hash cell by their distance to body i: under
+// near2 in near, and under far2 in later.
+func (c *Crowd) scan(i int32, key [2]int32, near2, far2 float64) {
+	s := c.slot(key)
+	first, end := c.table[s], c.table[s+1]
+	if first == end {
+		return
+	}
+	at, spots := c.bodies[i].at, c.cells[first:end]
+	for k := range spots {
+		o := &spots[k]
+		if o.body == i || o.key != key {
+			continue
+		}
+		gap := o.at.sub(at)
+		if d := gap.dot(gap); d < near2 && d < far2 {
+			c.near = append(c.near, neighbour{d, o.body})
+		} else if d < far2 {
+			c.later = append(c.later, neighbour{d, o.body})
+		}
+	}
+}
+
+// look sorts near from index n on and drops those out of sight, until there
+// are enough. It returns how many there are.
+func (c *Crowd) look(g *Grid, at Point, n int) int {
+	// Sight costs more than distance, so test it from the nearest one on. A
+	// heap finds that one without sorting the rest, with its root at the
+	// back to leave the front for those in sight.
+	h := c.near[n:]
+	for k := len(h)/2 - 1; k >= 0; k-- {
+		sink(h, k)
+	}
+	for len(h) > 0 && n < c.cfg.Neighbors {
+		o := h[len(h)-1]
+		h[len(h)-1] = h[0]
+		h = h[1:]
+		sink(h, 0)
+		if g.sees(at, c.bodies[o.body].at) {
 			c.near[n] = o
 			n++
 		}
 	}
-	c.near = c.near[:n]
+	return n
+}
+
+// sink restores a heap whose element k from the back may be too far up.
+func sink(h []neighbour, k int) {
+	top := len(h) - 1
+	if k > top {
+		return
+	}
+	v := h[top-k]
+	for {
+		j := 2*k + 1
+		if j > top {
+			break
+		}
+		if j < top && h[top-j-1].before(h[top-j]) {
+			j++
+		}
+		if !h[top-j].before(v) {
+			break
+		}
+		h[top-k] = h[top-j]
+		k = j
+	}
+	h[top-k] = v
 }
 
 // sees reports whether an agent at one point has to mind one at the other.
