@@ -166,11 +166,32 @@ func (s *Solid) check() error {
 	return nil
 }
 
-// triangles returns the solid's triangles in world space, and how they
-// fill the field.
-func (s *Solid) triangles() ([][3]Vec3, rasterMode) {
-	var local [][3]Vec3
-	mode := rasterConvex
+// circle holds the cosines and sines of the segments of a ring.
+var circle = func() (c [sphereSegments][2]float64) {
+	for j := range c {
+		sin, cos := exact.Sincos(2 * math.Pi * float64(j) / sphereSegments)
+		c[j] = [2]float64{cos, sin}
+	}
+	return c
+}()
+
+// mode returns how the solid's triangles fill the field.
+func (s *Solid) mode() rasterMode {
+	switch s.Shape {
+	case SolidMesh:
+		return rasterSurface
+	case SolidGround:
+		return rasterGround
+	}
+	return rasterConvex
+}
+
+// triangles calls yield with each of the solid's triangles in world space.
+// It may leave out rows of a ground that r does not reach.
+func (s *Solid) triangles(st *meshSetup, r *tileReach, yield func(a, b, c Vec3)) {
+	emit := func(a, b, c Vec3) {
+		yield(s.Transform.apply(a), s.Transform.apply(b), s.Transform.apply(c))
+	}
 	switch s.Shape {
 	case SolidBox:
 		h := s.HalfExtents
@@ -188,7 +209,8 @@ func (s *Solid) triangles() ([][3]Vec3, rasterMode) {
 			}
 		}
 		for _, f := range [6][4]int{{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}} {
-			local = append(local, [3]Vec3{c[f[0]], c[f[1]], c[f[2]]}, [3]Vec3{c[f[0]], c[f[2]], c[f[3]]})
+			emit(c[f[0]], c[f[1]], c[f[2]])
+			emit(c[f[0]], c[f[2]], c[f[3]])
 		}
 	case SolidSphere, SolidCapsule:
 		half := 0.0
@@ -197,62 +219,91 @@ func (s *Solid) triangles() ([][3]Vec3, rasterMode) {
 		}
 		// Rings from the top pole to the bottom one; a capsule repeats the
 		// equator, once on each end of its segment.
-		var rings [][sphereSegments]Vec3
+		var last [sphereSegments]Vec3
+		ring := func(first bool, sin, cos, off float64) {
+			var b [sphereSegments]Vec3
+			for j, c := range circle {
+				b[j] = Vec3{float64(s.Radius * float64(sin*c[0])), float64(s.Radius*cos) + off, float64(s.Radius * float64(sin*c[1]))}
+			}
+			if a := &last; !first {
+				for j := range sphereSegments {
+					k := (j + 1) % sphereSegments
+					emit(a[j], b[j], b[k])
+					emit(a[j], b[k], a[k])
+				}
+			}
+			last = b
+		}
 		for i := 0; i <= sphereRings; i++ {
 			sin, cos := exact.Sincos(math.Pi * float64(i) / sphereRings)
-			offsets := []float64{half}
+			off := half
 			if i > sphereRings/2 {
-				offsets[0] = -half
-			} else if i == sphereRings/2 && half > 0 {
-				offsets = append(offsets, -half)
+				off = -half
 			}
-			for _, off := range offsets {
-				var ring [sphereSegments]Vec3
-				for j := range ring {
-					ps, pc := exact.Sincos(2 * math.Pi * float64(j) / sphereSegments)
-					ring[j] = Vec3{float64(s.Radius * float64(sin*pc)), float64(s.Radius*cos) + off, float64(s.Radius * float64(sin*ps))}
-				}
-				rings = append(rings, ring)
-			}
-		}
-		for i := 1; i < len(rings); i++ {
-			a, b := &rings[i-1], &rings[i]
-			for j := range sphereSegments {
-				k := (j + 1) % sphereSegments
-				local = append(local, [3]Vec3{a[j], b[j], b[k]}, [3]Vec3{a[j], b[k], a[k]})
+			ring(i == 0, sin, cos, off)
+			if i == sphereRings/2 && half > 0 {
+				ring(false, sin, cos, -half)
 			}
 		}
 	case SolidMesh:
-		mode = rasterSurface
 		for i := 0; i+2 < len(s.Indices); i += 3 {
-			local = append(local, [3]Vec3{s.Vertices[s.Indices[i]], s.Vertices[s.Indices[i+1]], s.Vertices[s.Indices[i+2]]})
+			emit(s.Vertices[s.Indices[i]], s.Vertices[s.Indices[i+1]], s.Vertices[s.Indices[i+2]])
 		}
 	case SolidGround:
-		mode = rasterGround
 		at := func(i, j int) Vec3 {
 			return Vec3{float64(float64(i) * s.Spacing), s.Heights[j*s.Width+i], float64(float64(j) * s.Spacing)}
 		}
+		// While local Y is upright, a row covers the same cells whatever
+		// its heights are.
+		up := s.Transform.Axes[1]
+		upright := up.X == 0 && up.Z == 0
 		for j := 0; j+1 < s.Depth; j++ {
+			if upright && r != nil {
+				var row [4]Vec3
+				for k := range row {
+					row[k] = st.voxel(s.Transform.apply(at(k&1*(s.Width-1), j+k>>1)))
+				}
+				if r.misses(row[:]) {
+					continue
+				}
+			}
 			for i := 0; i+1 < s.Width; i++ {
 				p00, p10, p01, p11 := at(i, j), at(i+1, j), at(i, j+1), at(i+1, j+1)
-				local = append(local, [3]Vec3{p00, p11, p10}, [3]Vec3{p00, p01, p11})
+				emit(p00, p11, p10)
+				emit(p00, p01, p11)
 			}
 		}
 	}
-	for i := range local {
-		for k := range 3 {
-			local[i][k] = s.Transform.apply(local[i][k])
-		}
+}
+
+// tileReach is the part of the field, in voxels, that some tiles are baked from.
+type tileReach struct{ minX, maxX, minZ, maxZ float64 }
+
+// add grows r to the cells from ox, oz on and a margin around them that is
+// wider than any rounding.
+func (r *tileReach) add(ox, oz, w, d int32) {
+	r.minX, r.maxX = min(r.minX, float64(ox)-1), max(r.maxX, float64(ox+w)+1)
+	r.minZ, r.maxZ = min(r.minZ, float64(oz)-1), max(r.maxZ, float64(oz+d)+1)
+}
+
+// misses reports that nothing between the places v can touch r. It is
+// false when one of them is not a number.
+func (r *tileReach) misses(v []Vec3) bool {
+	left, right, near, far := true, true, true, true
+	for _, p := range v {
+		left, right = left && p.X < r.minX, right && p.X > r.maxX
+		near, far = near && p.Z < r.minZ, far && p.Z > r.maxZ
 	}
-	return local, mode
+	return left || right || near || far
 }
 
 // prepare puts the solid in voxels and decides which of its triangles are
 // flat enough to stand on. cos2 is the square of the cosine of the
-// steepest walkable slope.
-func (s *Solid) prepare(st *meshSetup, area uint8, cos2 float64) preparedSolid {
-	world, mode := s.triangles()
-	p := preparedSolid{mode: mode, area: area, tris: make([]vtri, 0, len(world))}
+// steepest walkable slope. Triangles that miss r are left out; a nil r keeps
+// all.
+func (s *Solid) prepare(st *meshSetup, area uint8, cos2 float64, r *tileReach) preparedSolid {
+	mode := s.mode()
+	p := preparedSolid{mode: mode, area: area}
 	if s.Unwalkable {
 		p.area = 0
 	}
@@ -261,7 +312,12 @@ func (s *Solid) prepare(st *meshSetup, area uint8, cos2 float64) preparedSolid {
 		centre = s.Transform.apply(Vec3{})
 	}
 	first := true
-	for _, w := range world {
+	s.triangles(st, r, func(a, b, c Vec3) {
+		w := [3]Vec3{a, b, c}
+		t := vtri{v: [3]Vec3{st.voxel(a), st.voxel(b), st.voxel(c)}}
+		if r != nil && r.misses(t.v[:]) {
+			return
+		}
 		n := w[1].sub(w[0]).cross(w[2].sub(w[0]))
 		switch mode {
 		case rasterConvex: // face away from the centre, whatever the winding
@@ -272,22 +328,21 @@ func (s *Solid) prepare(st *meshSetup, area uint8, cos2 float64) preparedSolid {
 		case rasterGround:
 			n.Y = math.Abs(n.Y)
 		}
-		t := vtri{walk: n.Y > 0 && float64(n.Y*n.Y) >= float64(cos2*n.dot(n))}
-		for k, v := range w {
-			t.v[k] = st.voxel(v)
-			if first {
-				p.min, p.max, first = t.v[k], t.v[k], false
-			}
-			p.min = Vec3{min(p.min.X, t.v[k].X), min(p.min.Y, t.v[k].Y), min(p.min.Z, t.v[k].Z)}
-			p.max = Vec3{max(p.max.X, t.v[k].X), max(p.max.Y, t.v[k].Y), max(p.max.Z, t.v[k].Z)}
+		t.walk = n.Y > 0 && float64(n.Y*n.Y) >= float64(cos2*n.dot(n))
+		if first {
+			p.min, p.max, first = t.v[0], t.v[0], false
+		}
+		for _, v := range t.v {
+			p.min = Vec3{min(p.min.X, v.X), min(p.min.Y, v.Y), min(p.min.Z, v.Z)}
+			p.max = Vec3{max(p.max.X, v.X), max(p.max.Y, v.Y), max(p.max.Z, v.Z)}
 		}
 		// The faces of a solid that stand on edge add nothing to its
 		// columns but a cell beyond, when they lie on the side of one.
 		e, f := t.v[1].sub(t.v[0]), t.v[2].sub(t.v[0])
 		if mode == rasterConvex && float64(e.X*f.Z) == float64(e.Z*f.X) {
-			continue
+			return
 		}
 		p.tris = append(p.tris, t)
-	}
+	})
 	return p
 }

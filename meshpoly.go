@@ -341,14 +341,27 @@ func (st *meshSetup) polys(conts []contour, td *tileData) error {
 	return nil
 }
 
+// bakeWork is the memory that the tiles of one bake take turns to use.
+type bakeWork struct {
+	heads  []int32
+	spans  []hfSpan
+	acc    []convexColumn
+	stamp  []uint32
+	mark   uint32
+	cols   []int32
+	cspans []cspan
+	first  []int32
+	dist   []int32
+}
+
 // bakeTile runs the whole pipeline for one tile.
-func (st *meshSetup) bakeTile(solids []preparedSolid, tx, tz int32) (*tileData, error) {
+func (st *meshSetup) bakeTile(work *bakeWork, solids []preparedSolid, tx, tz int32) (*tileData, error) {
 	ox, oz, w, d := st.tileCells(tx, tz)
 	td := &tileData{tx: tx, tz: tz, ox: ox, oz: oz, w: w, d: d}
-	hf := st.raster(solids, ox, oz, w, d)
+	hf := st.raster(work, solids, ox, oz, w, d)
 	hf.filter(st.height, st.climb)
-	c := hf.compact(st.height, st.climb, st.border)
-	c.erode(st.radius)
+	c := hf.compact(work, st.height, st.climb, st.border)
+	c.erode(work, st.radius)
 	if err := c.regions(); err != nil {
 		return nil, err
 	}
