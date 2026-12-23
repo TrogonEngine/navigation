@@ -43,8 +43,60 @@ func (g Grid) ClearLine(a, b Point) bool {
 	if !a.valid() || !b.valid() {
 		return false
 	}
-	_, ok := g.trace(a, b, nil)
-	return ok
+	return g.Open(a.Cell()) && g.Open(b.Cell()) && g.walk(a, b)
+}
+
+// walk is trace between two open cells, for those who need no cost. It takes
+// the same turns. It never leaves the box around the two cells, so it needs no
+// bounds of its own.
+func (g *Grid) walk(a, b Point) bool {
+	from, to, d := a.Cell(), b.Cell(), b.sub(a)
+	nx, nz := abs(to.X-from.X), abs(to.Z-from.Z)
+	sx, sz, row := 1., 1., g.width
+	if to.X < from.X {
+		sx = -1
+	}
+	if to.Z < from.Z {
+		sz, row = -1, -g.width
+	}
+	// The next sides of the column and the row, and how far along they are.
+	x, z := float64(from.X)+float64(.5*sx), float64(from.Z)+float64(.5*sz)
+	tx, tz := math.Inf(1), math.Inf(1)
+	if nx > 0 {
+		tx = (x - a.X) / d.X
+	}
+	if nz > 0 {
+		tz = (z - a.Z) / d.Z
+	}
+	at, column := g.index(from), int(sx)
+	for nx > 0 || nz > 0 {
+		stepX, stepZ := tx <= tz+corner, tz <= tx+corner
+		if math.Abs(tx-tz) <= corner && (g.blocked[at+column] || g.blocked[at+row]) {
+			return false
+		}
+		if stepX {
+			at += column
+			x += sx
+			if nx--; nx > 0 {
+				tx = (x - a.X) / d.X
+			} else {
+				tx = math.Inf(1)
+			}
+		}
+		if stepZ {
+			at += row
+			z += sz
+			if nz--; nz > 0 {
+				tz = (z - a.Z) / d.Z
+			} else {
+				tz = math.Inf(1)
+			}
+		}
+		if g.blocked[at] {
+			return false
+		}
+	}
+	return true
 }
 
 // trace integrates the cost of a straight walk, cell by cell. It fails on
@@ -343,6 +395,10 @@ func (s *puller) tighten(out []Point) []Point {
 				a := &beads[i]
 				if i >= j {
 					break
+				}
+				// Most pairs fail here, so look before adding up the cost.
+				if !s.g.ClearLine(a.at, b.at) {
+					continue
 				}
 				cost, ok := s.g.trace(a.at, b.at, &s.rates)
 				if !ok || !s.rates.even && !within(a.paid+cost, b.paid) {
