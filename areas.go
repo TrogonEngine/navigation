@@ -125,6 +125,7 @@ type rates struct {
 	of     [math.MaxUint8 + 1]int32
 	lowest int32
 	even   bool
+	closed bool // some kind is forbidden
 }
 
 func (r *rates) resolve(g *Grid, p Profile) {
@@ -138,7 +139,7 @@ func (r *rates) resolve(g *Grid, p Profile) {
 // resolveKinds prices the kinds of a grid or a mesh, kinds[0] being
 // unmarked ground. Nil kinds hold only unmarked ground.
 func (r *rates) resolveKinds(kinds []string, p Profile) {
-	r.lowest, r.even = unit, true
+	r.lowest, r.even, r.closed = unit, true, false
 	r.of[0] = unit
 	for k := range max(1, len(kinds)) {
 		name := ""
@@ -151,6 +152,7 @@ func (r *rates) resolveKinds(kinds []string, p Profile) {
 		}
 		r.of[k] = rate
 		r.even = r.even && rate == unit
+		r.closed = r.closed || rate < 0
 		if rate > 0 && (k == 0 || rate < r.lowest) {
 			r.lowest = rate
 		}

@@ -4,6 +4,7 @@ package nav
 
 import (
 	"math"
+	"slices"
 	"sync"
 )
 
@@ -125,9 +126,22 @@ type visit struct {
 	done   bool
 }
 
+// Larger maps than denseCells keep their visits in square tiles, handed out
+// as a search reaches them, so its memory follows the ground it covers.
+const (
+	tileBits  = 5
+	tileSide  = 1 << tileBits
+	tileCells = tileSide * tileSide
+	// keptTiles bounds what a pooled search holds on to, at 24 KiB each. It
+	// covers MaxExpansions over open ground.
+	keptTiles = 128
+)
+
+type tile [tileCells]visit
+
 // search is the working set of one query. Room-sized grids index a pooled
-// dense table by cell, stamped per search so it never needs clearing.
-// Larger maps keep a sparse table so the expansion cap stays meaningful.
+// dense table by cell and larger ones a pool of tiles. Visits are stamped
+// per search, so neither ever needs clearing.
 type search struct {
 	g           Grid
 	q           Query
@@ -145,10 +159,14 @@ type search struct {
 	cuts   []cut
 	slope  int64
 
-	stamp  uint32
-	dense  []visit
-	sparse map[int32]visit
-	open   queue
+	stamp   uint32
+	dense   []visit
+	tiled   bool
+	columns int
+	tileAt  []int32 // per tile of the map, one more than its index in tiles
+	tiles   []*tile
+	used    int
+	open    queue
 
 	reached []bool // per patch
 	via     []uint32
@@ -170,7 +188,11 @@ const maxCuts = 16
 var searches = sync.Pool{New: func() any { return new(search) }}
 
 func (s *search) release() {
-	s.g, s.q, s.path, s.sparse = Grid{}, Query{}, Path{}, nil
+	s.g, s.q, s.path = Grid{}, Query{}, Path{}
+	if len(s.tiles) > keptTiles {
+		clear(s.tiles[keptTiles:])
+		s.tiles = s.tiles[:keptTiles]
+	}
 	searches.Put(s)
 }
 
@@ -239,21 +261,44 @@ func (s *search) begin(g Grid, q Query, foot bool) {
 	}
 	s.slope = int64(s.rates.lowest) * 2
 	s.findCuts()
-	if len(g.blocked) > denseCells {
-		s.sparse = make(map[int32]visit)
-	} else {
-		s.sparse = nil
-		if cap(s.dense) < len(g.blocked) {
-			s.dense, s.stamp = make([]visit, len(g.blocked)), 0
-		}
-		s.dense = s.dense[:cap(s.dense)]
-		if s.stamp++; s.stamp == 0 {
-			clear(s.dense)
-			s.stamp = 1
-		}
-	}
+	s.prepare()
 	s.best, s.bestDist = s.start, distance(q.Start, s.end)
 	s.relax(s.start, s.start, q.Start, 0, -1)
+}
+
+// prepare readies an empty table of visits.
+func (s *search) prepare() {
+	g := &s.g
+	if s.tiled = len(g.blocked) > denseCells; s.tiled {
+		s.columns = (g.width + tileSide - 1) >> tileBits
+		n := s.columns * ((g.height + tileSide - 1) >> tileBits)
+		s.tileAt = slices.Grow(s.tileAt[:0], n)[:n]
+		clear(s.tileAt)
+		s.used = 0
+	} else if len(s.dense) < len(g.blocked) {
+		s.dense = make([]visit, len(g.blocked))
+	}
+	if s.stamp++; s.stamp == 0 {
+		clear(s.dense)
+		for _, t := range s.tiles {
+			clear(t[:])
+		}
+		s.stamp = 1
+	}
+}
+
+// tileVisit returns the entry of a cell on a large grid. As with those in
+// dense, it is stale unless its stamp is that of the search.
+func (s *search) tileVisit(c Cell) *visit {
+	at := &s.tileAt[c.Z>>tileBits*s.columns+c.X>>tileBits]
+	if *at == 0 {
+		if s.used == len(s.tiles) {
+			s.tiles = append(s.tiles, new(tile))
+		}
+		s.used++
+		*at = int32(s.used)
+	}
+	return &s.tiles[*at-1][c.Z%tileSide*tileSide+c.X%tileSide]
 }
 
 // stop ends a search that has nowhere to go.
@@ -263,19 +308,25 @@ func (s *search) stop(f Failure) {
 }
 
 // check rules the goal out before searching, as far as regions can tell.
+// On a large grid Closest gets no such answer: choosing the closest cell
+// would take a look at the whole map, and the search caps its own cost.
 func (s *search) check() {
 	g := &s.g
-	m := g.regions
 	if g.blocked[s.goal] {
 		s.fail = Failure{Reason: GoalBlocked, Cell: s.q.Goal}
 	} else if s.rates.at(g, int(s.goal)) < 0 {
 		s.fail = Failure{Reason: Forbidden, Cell: s.q.Goal, Area: g.Area(s.q.Goal)}
 	}
-	if m == nil {
+	if g.regions == nil && (s.q.Closest || s.fail.Reason != Complete) {
 		return
 	}
-	from, to := m.patch[s.start], m.patch[s.goal]
-	if from == to {
+	m := g.regionMap()
+	from, to := g.patchAt(m, s.start), g.patchAt(m, s.goal)
+	if from == to || !s.rates.closed && m.root[from] == m.root[to] {
+		return
+	}
+	if g.links == nil && !s.q.Closest && s.fail.Reason == Complete && m.root[from] != m.root[to] {
+		s.fail = s.unreachable()
 		return
 	}
 	if cap(s.reached) < len(m.first) {
@@ -283,7 +334,7 @@ func (s *search) check() {
 		s.via = make([]uint32, len(m.first))
 	}
 	s.reached, s.via = s.reached[:len(m.first)], s.via[:len(m.first)]
-	s.spread(from, false)
+	s.spread(m, from, to, false)
 	if s.reached[to] || s.fail.Reason != Complete {
 		return
 	}
@@ -293,7 +344,7 @@ func (s *search) check() {
 	}
 	// Would the goal be in reach if no area were forbidden? Then name the
 	// first one in the way.
-	s.spread(from, true)
+	s.spread(m, from, to, true)
 	if s.reached[to] {
 		for p := to; p != from; p = s.via[p] {
 			if c := g.cell(m.first[p]); s.rates.at(g, int(m.first[p])) < 0 {
@@ -301,7 +352,9 @@ func (s *search) check() {
 			}
 		}
 	}
-	s.spread(from, false)
+	if s.q.Closest { // closest reads it
+		s.spread(m, from, to, false)
+	}
 }
 
 func (s *search) unreachable() Failure {
@@ -310,9 +363,9 @@ func (s *search) unreachable() Failure {
 	return f
 }
 
-// spread marks the patches in reach of one, breadth first.
-func (s *search) spread(from uint32, trespass bool) {
-	m := s.g.regions
+// spread marks the patches in reach of one, breadth first. It stops at the
+// patch it looks for.
+func (s *search) spread(m *regionMap, from, to uint32, trespass bool) {
 	clear(s.reached)
 	s.reached[from] = true
 	if m.from == nil {
@@ -328,6 +381,9 @@ func (s *search) spread(from uint32, trespass bool) {
 			}
 			s.reached[e.to] = true
 			s.via[e.to] = p
+			if e.to == to {
+				return
+			}
 			s.pending = append(s.pending, e.to)
 		}
 	}
@@ -405,47 +461,27 @@ func (s *search) estimate(c Cell) int64 {
 	return e
 }
 
-func (s *search) get(i int32) (visit, bool) {
-	if s.sparse != nil {
-		v, ok := s.sparse[i]
-		return v, ok
+// get returns the visit of a cell that the search has reached.
+func (s *search) get(i int32) visit {
+	if s.tiled {
+		return *s.tileVisit(s.g.cell(i))
 	}
-	v := s.dense[i]
-	return v, v.stamp == s.stamp
+	return s.dense[i]
 }
 
 // relax offers a way into cell i, which must be open.
 func (s *search) relax(parent, i int32, c Cell, cost int64, edge int32) {
-	if s.sparse != nil {
-		if old, ok := s.sparse[i]; ok && old.cost <= cost {
-			return
-		}
-		s.sparse[i] = visit{cost: cost, parent: parent, edge: edge}
+	var v *visit
+	if s.tiled {
+		v = s.tileVisit(c)
 	} else {
-		v := &s.dense[i]
-		if v.stamp == s.stamp && v.cost <= cost {
-			return
-		}
-		*v = visit{cost: cost, parent: parent, edge: edge, stamp: s.stamp}
+		v = &s.dense[i]
 	}
+	if v.stamp == s.stamp && v.cost <= cost {
+		return
+	}
+	*v = visit{cost: cost, parent: parent, edge: edge, stamp: s.stamp}
 	s.open.push(node{cost + s.estimate(c), cost, i})
-}
-
-// expand marks cell i as settled, unless an earlier node did.
-func (s *search) expand(i int32) bool {
-	if s.sparse != nil {
-		v := s.sparse[i]
-		if v.done {
-			return false
-		}
-		v.done = true
-		s.sparse[i] = v
-		return true
-	}
-	v := &s.dense[i]
-	first := !v.done
-	v.done = true
-	return first
 }
 
 // run expands at most n nodes. Stopping between calls changes nothing
@@ -455,12 +491,19 @@ func (s *search) run(n int) {
 	n = min(n, s.q.Limit-s.count)
 	for n > 0 && !s.over && len(s.open) > 0 {
 		at := s.open.pop()
-		if !s.expand(at.cell) {
+		c := g.cell(at.cell)
+		var v *visit
+		if s.tiled {
+			v = s.tileVisit(c)
+		} else {
+			v = &s.dense[at.cell]
+		}
+		if v.done { // by an earlier node
 			continue
 		}
+		v.done = true
 		s.count++
 		n--
-		c := g.cell(at.cell)
 		if d := distance(c, s.end); d < s.bestDist {
 			s.best, s.bestDist = at.cell, d
 		}
@@ -515,11 +558,11 @@ func (s *search) finish() {
 	}
 	s.route = append(s.route[:0], s.best)
 	for at := s.best; at != s.start; {
-		v, _ := s.get(at)
+		v := s.get(at)
 		at = v.parent
 		s.route = append(s.route, at)
 	}
-	end, _ := s.get(s.best)
+	end := s.get(s.best)
 	s.path = Path{Partial: partial, Expanded: s.count, Cost: float64(end.cost) / stepUnit, Failure: s.fail}
 	if !s.foot {
 		s.pull()
@@ -537,7 +580,7 @@ func (s *search) pull() {
 	out := make([]Cell, 1, min(n, 8))
 	out[0] = g.cell(last)
 	for i := 1; i < n; i++ {
-		v, _ := s.get(at(i))
+		v := s.get(at(i))
 		if v.edge >= 0 {
 			if prev := at(i - 1); prev != last {
 				out = append(out, g.cell(prev))
@@ -553,7 +596,7 @@ func (s *search) pull() {
 		if s.rates.even {
 			ok = g.clear(out[len(out)-1], c)
 		} else {
-			from, _ := s.get(last)
+			from := s.get(last)
 			var cost float64
 			cost, ok = g.trace(out[len(out)-1].Center(), c.Center(), &s.rates)
 			ok = ok && within(cost, float64(float64(v.cost-from.cost)/stepUnit))

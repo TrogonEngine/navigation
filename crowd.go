@@ -586,7 +586,7 @@ func (c *Crowd) detour(g *Grid, at, target Point, p Profile) (Point, float64, bo
 	for bend > 0 && g.ClearLine(at, g.cell(s.route[bend-1]).Center()) {
 		bend--
 	}
-	v, _ := s.get(s.route[bend])
+	v := s.get(s.route[bend])
 	return g.cell(s.route[bend]).Center(), s.path.Cost - float64(float64(v.cost)/stepUnit), true
 }
 

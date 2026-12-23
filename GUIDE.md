@@ -82,7 +82,7 @@ A step costs the mean of its two cells, one on plain ground. `Path.Cost` measure
 ## When a route falls short
 
 - Check `Path.Partial` and `Path.Failure` before following a route. A blocked start or an endpoint outside a single grid gives no waypoints. For an unreachable goal, `Grid.Find` can return a usable prefix. To request that behaviour with `Grid.Query`, set `Closest`.
-- Searches expand at most 20,000 nodes by default. Raise `Query.Limit` for costly areas on large grids. Above 262,144 cells, grids skip region baking, so proving a goal unreachable can use the full budget.
+- Searches expand at most 20,000 nodes by default. Raise `Query.Limit` for costly areas on large grids. Search memory is pooled and follows the ground a search covers, not the size of the map. Above 262,144 cells, `Find` and other `Closest` queries still search up to the limit for an unreachable goal. Without `Closest`, `Grid.Query` fails at once, as on smaller grids.
 - [`Stitch`](stitch.go) joins adjacent door cells in world coordinates. `Bridge` joins nonadjacent cells by a link. Both rooms share one search budget. Keep the start in the first room and the goal in the second. If the second room has a zero `Grid` or the goal lies outside it, `Seam.Find` stops at the exit if it can reach it.
 
 ## Overlapping surfaces

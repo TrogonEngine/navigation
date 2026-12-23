@@ -541,7 +541,7 @@ func TestFailures(t *testing.T) {
 	}
 }
 
-// Past the dense limit there are no regions, so only the search can tell.
+// Past the dense limit regions join up block by block, with the same answers.
 func TestSparseLinks(t *testing.T) {
 	g := must(nav.Bake(600, 500, 0, []nav.Rect{{Min: cell{X: 10}, Max: cell{X: 10, Z: 499}}, {Min: cell{Z: 9}, Max: cell{X: 9, Z: 9}}}))
 	g = must(g.WithAreas([]nav.Area{{Kind: "mud", Rect: nav.Rect{Min: cell{X: 12}, Max: cell{X: 12, Z: 499}}}}))
@@ -552,11 +552,11 @@ func TestSparseLinks(t *testing.T) {
 		t.Fatalf("%+v", p)
 	}
 	q.Profile = must(nav.NewProfile(nil, "jump"))
-	if p := g.Query(q); p.Failure != (nav.Failure{Reason: nav.Unreachable, Cell: q.Goal}) || p.Expanded != 90 {
+	if p := g.Query(q); p.Failure != (nav.Failure{Reason: nav.Unreachable, Cell: q.Goal, Region: cell{X: 11}, HasRegion: true}) || p.Expanded != 0 {
 		t.Fatalf("%+v", p)
 	}
-	if _, ok := g.Region(q.Start); ok {
-		t.Fatal("region on a sparse grid")
+	if r, ok := g.Region(q.Start); !ok || r != (cell{}) {
+		t.Fatal(r, ok)
 	}
 }
 
