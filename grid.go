@@ -26,6 +26,7 @@ type Grid struct {
 	blocked       []bool
 	tick          uint64
 	regions       *regionMap // nil past denseCells
+	blocks        *blockMap  // nil up to denseCells
 	areas         *areaMap   // nil without areas
 	links         *linkMap   // nil without links
 }
@@ -88,12 +89,17 @@ func (g Grid) WithDoor(tick uint64, cells []Cell, open bool) (Grid, error) {
 			return g, fmt.Errorf("invalid door cell %v", c)
 		}
 	}
-	g.blocked = slices.Clone(g.blocked)
+	old := g.blocked
+	g.blocked = slices.Clone(old)
 	for _, c := range cells {
 		g.blocked[g.index(c)] = !open
 	}
 	g.tick = tick
-	g.labelRegions()
+	if g.blocks != nil {
+		g.relabelBlocks(old, cells)
+	} else {
+		g.labelRegions()
+	}
 	return g, nil
 }
 func abs(n int) int {

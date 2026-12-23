@@ -38,12 +38,13 @@ func BenchmarkFindMaze(b *testing.B) {
 	}
 }
 
-// Grids past the dense limit keep the sparse table and its expansion cap.
+// Grids past the dense limit search in tiles, up to the expansion cap.
 func BenchmarkFindSparseCap(b *testing.B) {
 	g, err := nav.Bake(600, 500, 0, []nav.Rect{{Min: nav.Cell{X: 110}, Max: nav.Cell{X: 110, Z: 499}}})
 	if err != nil {
 		b.Fatal(err)
 	}
+	b.ReportAllocs()
 	for b.Loop() {
 		p := g.Find(nav.Cell{X: 5, Z: 3}, nav.Cell{X: 200, Z: 3})
 		if p.Expanded != nav.MaxExpansions {
@@ -70,5 +71,70 @@ func BenchmarkFindField256(b *testing.B) {
 		if p := g.Find(nav.Cell{X: 1, Z: 1}, nav.Cell{X: n - 2, Z: n - 2}); p.Partial {
 			b.Fatal(p)
 		}
+	}
+}
+
+// A short walk on a large map should cost what it covers, not what the
+// map does.
+func BenchmarkFindLocal2048(b *testing.B) {
+	g := mazeGrid(2048)
+	b.ReportAllocs()
+	for b.Loop() {
+		if p := g.Find(nav.Cell{X: 1, Z: 2030}, nav.Cell{X: 6, Z: 1990}); p.Partial {
+			b.Fatal(p)
+		}
+	}
+}
+
+// A sealed goal on a large map needs no search, even right after a door.
+func BenchmarkQueryUnreachable4096(b *testing.B) {
+	const n = 4096
+	g, err := nav.Bake(n, n, 0, []nav.Rect{{Min: nav.Cell{X: 110}, Max: nav.Cell{X: 110, Z: n - 1}}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	q := nav.Query{Start: nav.Cell{X: 5, Z: 3}, Goal: nav.Cell{X: 200, Z: 3}}
+	query := func(b *testing.B, g nav.Grid) {
+		if p := g.Query(q); p.Failure.Reason != nav.Unreachable || p.Expanded != 0 {
+			b.Fatal(p)
+		}
+	}
+	b.Run("Settled", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			query(b, g)
+		}
+	})
+	b.Run("AfterDoor", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := uint64(1); b.Loop(); i++ {
+			next, err := g.WithDoor(i, []nav.Cell{{X: 3, Z: 3}}, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			query(b, next)
+		}
+	})
+}
+
+func BenchmarkBake4096(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		mazeGrid(4096)
+	}
+}
+
+// A door relabels the regions of its grid, or of its block on a large one.
+func BenchmarkDoor(b *testing.B) {
+	for _, n := range []int{128, 512, 4096} {
+		g := mazeGrid(n)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := uint64(1); b.Loop(); i++ {
+				if _, err := g.WithDoor(i, []nav.Cell{{X: 3, Z: 3}}, i%2 == 0); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
