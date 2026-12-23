@@ -5,6 +5,7 @@ package nav
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/trogonengine/core/exact"
 )
@@ -121,13 +122,18 @@ type heightfield struct {
 	free   int32
 }
 
-func newHeightfield(ox, oz, w, d, top int32) *heightfield {
-	hf := &heightfield{w: w, d: d, ox: ox, oz: oz, top: top, heads: make([]int32, w*d), free: -1}
+func newHeightfield(work *bakeWork, ox, oz, w, d, top int32) *heightfield {
+	work.heads = resize(work.heads, int(w*d))
+	hf := &heightfield{w: w, d: d, ox: ox, oz: oz, top: top, heads: work.heads, spans: work.spans[:0], free: -1}
 	for i := range hf.heads {
 		hf.heads[i] = -1
 	}
 	return hf
 }
+
+// resize returns s with n elements of any value, in the same memory if it
+// has room.
+func resize[T any](s []T, n int) []T { return slices.Grow(s[:0], n)[:n] }
 
 // addSpan merges a span into its column. The top of the merged span
 // takes the area of whichever was higher; within thr layers of each other
@@ -216,23 +222,35 @@ func setAxis(v *Vec3, a int, f float64) {
 // clip keeps the part of a convex polygon on one side of the plane where
 // the axis is at: above it, or below it.
 func clip(in []Vec3, out *[12]Vec3, a int, at float64, above bool) []Vec3 {
+	if len(in) == 0 {
+		return nil
+	}
 	n := 0
+	p := &in[0]
+	first := axis(*p, a) - at
+	if !above {
+		first = -first
+	}
+	dp := first
 	for i := range in {
-		p, q := in[i], in[(i+1)%len(in)]
-		dp, dq := axis(p, a)-at, axis(q, a)-at
-		if !above {
-			dp, dq = -dp, -dq
+		q, dq := &in[0], first
+		if i+1 < len(in) {
+			q = &in[i+1]
+			if dq = axis(*q, a) - at; !above {
+				dq = -dq
+			}
 		}
 		if dp >= 0 {
-			out[n] = p
+			out[n] = *p
 			n++
 		}
 		if dp > 0 && dq < 0 || dp < 0 && dq > 0 {
-			r := p.add(q.sub(p).scale(dp / (dp - dq)))
+			r := p.add(q.sub(*p).scale(dp / (dp - dq)))
 			setAxis(&r, a, at)
 			out[n] = r
 			n++
 		}
+		p, dp = q, dq
 	}
 	return out[:n]
 }
@@ -294,12 +312,16 @@ func (hf *heightfield) rasterize(t *vtri, put func(col int32, ylo, yhi float64))
 }
 
 // raster fills the field of one tile with the solids that reach it.
-func (st *meshSetup) raster(solids []preparedSolid, ox, oz, w, d int32) *heightfield {
+func (st *meshSetup) raster(work *bakeWork, solids []preparedSolid, ox, oz, w, d int32) *heightfield {
 	b := st.border
-	hf := newHeightfield(ox-b, oz-b, w+2*b, d+2*b, st.top)
-	var acc []convexColumn
-	var stamp []uint32
-	var mark uint32
+	hf := newHeightfield(work, ox-b, oz-b, w+2*b, d+2*b, st.top)
+	// A column of acc holds something for the current solid only while its
+	// stamp is mark, which never repeats within a bake.
+	acc, stamp := work.acc, work.stamp
+	if len(acc) < len(hf.heads) {
+		acc, stamp = make([]convexColumn, len(hf.heads)), make([]uint32, len(hf.heads))
+		work.acc, work.stamp, work.mark = acc, stamp, 0
+	}
 	for si := range solids {
 		s := &solids[si]
 		if s.max.X < float64(hf.ox) || s.min.X > float64(hf.ox+hf.w) || s.max.Z < float64(hf.oz) || s.min.Z > float64(hf.oz+hf.d) ||
@@ -325,11 +347,8 @@ func (st *meshSetup) raster(solids []preparedSolid, ox, oz, w, d int32) *heightf
 		case rasterConvex:
 			// The faces bound a solid: fill each column from the lowest
 			// face to the highest, which decides whether it is walkable.
-			if acc == nil {
-				acc, stamp = make([]convexColumn, len(hf.heads)), make([]uint32, len(hf.heads))
-			}
-			mark++
-			var cols []int32
+			work.mark++
+			mark, cols := work.mark, work.cols[:0]
 			for ti := range s.tris {
 				t := &s.tris[ti]
 				hf.rasterize(t, func(col int32, ylo, yhi float64) {
@@ -359,8 +378,10 @@ func (st *meshSetup) raster(solids []preparedSolid, ox, oz, w, d int32) *heightf
 				}
 				hf.addSpan(col, c.smin, max(c.smax, c.smin+1), area, st.climb)
 			}
+			work.cols = cols
 		}
 	}
+	work.spans = hf.spans
 	return hf
 }
 
@@ -478,8 +499,8 @@ func (c *compact) neighbour(x, z int32, s *cspan, dir int) int32 {
 	return c.first[(z+dirZ(dir))*c.w+x+dirX(dir)] + s.con[dir]
 }
 
-func (hf *heightfield) compact(height, climb, border int32) *compact {
-	c := &compact{w: hf.w, d: hf.d, first: make([]int32, len(hf.heads)+1), border: border}
+func (hf *heightfield) compact(work *bakeWork, height, climb, border int32) *compact {
+	c := &compact{w: hf.w, d: hf.d, first: resize(work.first, len(hf.heads)+1), spans: work.cspans[:0], border: border}
 	for col := range hf.heads {
 		c.first[col] = int32(len(c.spans))
 		for i := hf.heads[col]; i != -1; i = hf.spans[i].next {
@@ -489,6 +510,7 @@ func (hf *heightfield) compact(height, climb, border int32) *compact {
 		}
 	}
 	c.first[len(hf.heads)] = int32(len(c.spans))
+	work.first, work.cspans = c.first, c.spans
 	for z := range c.d {
 		for x := range c.w {
 			col := z*c.w + x
@@ -517,11 +539,12 @@ func (hf *heightfield) compact(height, climb, border int32) *compact {
 
 // erode clears every span closer than radius cells to an edge, with the
 // chamfer distance of Recast: 2 per step, 3 per diagonal.
-func (c *compact) erode(radius int32) {
+func (c *compact) erode(work *bakeWork, radius int32) {
 	if radius == 0 {
 		return
 	}
-	dist := make([]int32, len(c.spans))
+	dist := resize(work.dist, len(c.spans))
+	work.dist = dist
 	for z := range c.d {
 		for x := range c.w {
 			col := z*c.w + x

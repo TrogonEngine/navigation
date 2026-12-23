@@ -67,12 +67,13 @@ func BakeMesh(cfg MeshConfig, solids []Solid) (Mesh, error) {
 		return Mesh{}, err
 	}
 	m := Mesh{st: &st, kinds: []string{""}, tiles: make([]meshTile, st.tilesX*st.tilesZ), line: &lineage{}}
-	prepared, err := m.prepare(solids)
+	prepared, err := m.prepare(solids, nil)
 	if err != nil {
 		return Mesh{}, err
 	}
+	var work bakeWork
 	for i := range m.tiles {
-		if m.tiles[i].data, err = st.bakeTile(prepared, int32(i)%st.tilesX, int32(i)/st.tilesX); err != nil {
+		if m.tiles[i].data, err = st.bakeTile(&work, prepared, int32(i)%st.tilesX, int32(i)/st.tilesX); err != nil {
 			return Mesh{}, err
 		}
 	}
@@ -83,8 +84,9 @@ func BakeMesh(cfg MeshConfig, solids []Solid) (Mesh, error) {
 	return m, nil
 }
 
-// prepare checks the solids and adds their kinds of ground to the mesh.
-func (m *Mesh) prepare(solids []Solid) ([]preparedSolid, error) {
+// prepare checks the solids and adds their kinds of ground to the mesh. It
+// may leave out what r does not reach; a nil r keeps everything.
+func (m *Mesh) prepare(solids []Solid, r *tileReach) ([]preparedSolid, error) {
 	out := make([]preparedSolid, 0, len(solids))
 	for i := range solids {
 		s := &solids[i]
@@ -98,7 +100,9 @@ func (m *Mesh) prepare(solids []Solid) ([]preparedSolid, error) {
 			}
 			m.kinds = append(m.kinds, s.Area)
 		}
-		out = append(out, s.prepare(m.st, uint8(k+1), m.st.cos2))
+		if p := s.prepare(m.st, uint8(k+1), m.st.cos2, r); len(p.tris) > 0 {
+			out = append(out, p)
+		}
 	}
 	return out, nil
 }
@@ -128,24 +132,27 @@ func (m Mesh) Rebake(solids []Solid, changed Bounds) (Mesh, error) {
 	lo, hi := st.voxel(changed.Min), st.voxel(changed.Max)
 	b := float64(st.border)
 	var dirty []int32
+	r := tileReach{math.Inf(1), math.Inf(-1), math.Inf(1), math.Inf(-1)}
 	for i := range m.tiles {
 		ox, oz, w, d := st.tileCells(int32(i)%st.tilesX, int32(i)/st.tilesX)
 		if hi.X >= float64(ox)-b && lo.X <= float64(ox+w)+b && hi.Z >= float64(oz)-b && lo.Z <= float64(oz+d)+b {
 			dirty = append(dirty, int32(i))
+			r.add(ox-st.border, oz-st.border, w+2*st.border, d+2*st.border)
 		}
 	}
 	if len(dirty) == 0 {
 		return m, nil
 	}
 	n := Mesh{st: st, kinds: slices.Clone(m.kinds), tiles: slices.Clone(m.tiles), line: m.line}
-	prepared, err := n.prepare(solids)
+	prepared, err := n.prepare(solids, &r)
 	if err != nil {
 		return m, err
 	}
+	var work bakeWork
 	relink := make([]bool, len(n.tiles))
 	for _, i := range dirty {
 		tx, tz := i%st.tilesX, i/st.tilesX
-		if n.tiles[i].data, err = st.bakeTile(prepared, tx, tz); err != nil {
+		if n.tiles[i].data, err = st.bakeTile(&work, prepared, tx, tz); err != nil {
 			return m, err
 		}
 		relink[i] = true
@@ -156,8 +163,8 @@ func (m Mesh) Rebake(solids []Solid, changed Bounds) (Mesh, error) {
 		}
 	}
 	n.number()
-	for i, r := range relink {
-		if r {
+	for i, stale := range relink {
+		if stale {
 			n.link(int32(i))
 		}
 	}
